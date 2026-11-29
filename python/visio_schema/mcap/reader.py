@@ -9,7 +9,7 @@ imported lazily.
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 
 from google.protobuf.timestamp_pb2 import Timestamp
@@ -26,6 +26,34 @@ _INSTALL_HINT = (
     "MCAP support needs the 'mcap' package — install it with "
     "`pip install mcap`."
 )
+
+
+_RotationIdentity = tuple[str, int, bool]
+
+
+def _rotation_from_metadata(
+    rows: Sequence[Mapping[str, str]], label: str | Path,
+) -> _RotationIdentity | None:
+    """Read zero or one `visio.rotation` record's string-to-string metadata.
+
+    Example row: {"version": "1", "recording_id": "take-id", "part_index": "0",
+    "video_continuation": "false"}. Multiple identities for one file are ambiguous.
+    """
+    if not rows:
+        return None
+    if len(rows) != 1:
+        raise ValueError(f"{label}: duplicate rotation metadata")
+    row = rows[0]
+    try:
+        part = int(row["part_index"])
+        identity = row["recording_id"]
+        valid = (row["version"] == "1" and row["video_continuation"] in {"true", "false"}
+                 and identity and part >= 0)
+    except (KeyError, ValueError) as exc:
+        raise ValueError(f"{label}: invalid rotation metadata") from exc
+    if not valid:
+        raise ValueError(f"{label}: invalid rotation metadata")
+    return identity, part, row["video_continuation"] == "true"
 
 
 def _reader_api():

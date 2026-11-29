@@ -59,6 +59,10 @@ from mcap.records import Metadata
 from mcap.stream_reader import StreamReader
 
 from visio_schema import message_class
+from visio_schema.mcap.reader import (
+    _rotation_from_metadata,
+    _RotationIdentity,
+)
 
 from ._decode import KEYFRAME_FORMATS, is_keyframe
 from .adapters import AdapterContext, AdapterFactory, build_adapter
@@ -375,34 +379,6 @@ class _KeyframeProgress:
                 f"among them — this stream cannot be sampled sparsely. Use "
                 f"Session.stream() to decode it in full."
             )
-
-
-_RotationIdentity = tuple[str, int, bool]
-
-
-def _rotation_from_metadata(
-    rows: Sequence[Mapping[str, str]], label: str | Path,
-) -> _RotationIdentity | None:
-    """Read zero or one `visio.rotation` record's string-to-string metadata.
-
-    Example row: {"version": "1", "recording_id": "take-id", "part_index": "0",
-    "video_continuation": "false"}. Multiple identities for one file are ambiguous.
-    """
-    if not rows:
-        return None
-    if len(rows) != 1:
-        raise ValueError(f"{label}: duplicate rotation metadata")
-    row = rows[0]
-    try:
-        part = int(row["part_index"])
-        identity = row["recording_id"]
-        valid = (row["version"] == "1" and row["video_continuation"] in {"true", "false"}
-                 and identity and part >= 0)
-    except (KeyError, ValueError) as exc:
-        raise ValueError(f"{label}: invalid rotation metadata") from exc
-    if not valid:
-        raise ValueError(f"{label}: invalid rotation metadata")
-    return identity, part, row["video_continuation"] == "true"
 
 
 def _rotation_order(
