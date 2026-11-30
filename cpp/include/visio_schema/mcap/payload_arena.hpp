@@ -27,17 +27,35 @@
 #include <utility>
 #include <vector>
 
+#include "visio_schema/mcap/operation_stats.hpp"
+
 namespace visio_schema::mcap {
 
 class PayloadArena {
  public:
+   // Owner-serialized accounting, not OS residency. A touched chunk can
+   // contain unwritten pages; reclaiming chunks remain touched until success.
+   struct Memory {
+     std::size_t capacity_bytes = 0;
+     std::size_t live_payload_bytes = 0;
+     std::size_t touched_chunk_bytes = 0;
+     std::size_t reclaiming_chunk_bytes = 0;
+     std::size_t peak_touched_chunk_bytes = 0;
+     std::uint64_t reclaim_attempts = 0;
+     std::uint64_t reclaim_failures = 0;
+     OperationStats put, reclaim;
+     // Diagnostic identity for joining an OS mapping, not resident bytes.
+     std::uintptr_t base_address = 0;
+   };
   // The owner takes/completes under its serialization, runs outside it, and
   // keeps the arena alive until completion. The claimed chunk cannot be
   // reused.
   class Reclaim {
    public:
     Reclaim(Reclaim&& other) noexcept
-        : arena_(std::exchange(other.arena_, nullptr)), chunk_(other.chunk_) {}
+        : arena_(std::exchange(other.arena_, nullptr)),
+          chunk_(other.chunk_),
+          work_(std::exchange(other.work_, {})) {}
     Reclaim(const Reclaim&) = delete;
     Reclaim& operator=(const Reclaim&) = delete;
     int Run() const noexcept;  // 0 or errno; preserves/logs failures once
@@ -48,6 +66,7 @@ class PayloadArena {
         : arena_(arena), chunk_(chunk) {}
     PayloadArena* arena_;
     std::size_t chunk_;
+    mutable OperationStats work_;  // Run owns it until serialized completion.
   };
 
   // A record's bytes, owned: destroying it frees its place in the arena.
@@ -98,13 +117,14 @@ class PayloadArena {
   // Bytes the arena may hold resident: every chunk written since it was last
   // handed back.
   std::size_t resident_bytes() const;
+  Memory memory() const;
 
   void CompleteReclaim(Reclaim&& reclaim, int error);
 
  private:
   enum class Residency : std::uint8_t { Untouched, Touched, Reclaiming };
   static constexpr std::size_t kNoChunk = SIZE_MAX;
-  std::optional<Reclaim> Free(std::size_t offset);
+  std::optional<Reclaim> Free(std::size_t offset, std::size_t size);
   std::size_t ChooseChunk(std::size_t size) const;
   std::size_t LowestFreeChunk() const;
 
@@ -115,6 +135,13 @@ class PayloadArena {
   std::vector<Residency> residency_;  // bounded by the existing chunk count
   std::size_t current_ = kNoChunk;    // the chunk Put() bumps into
   std::size_t fill_ = 0;              // bytes used in current_
+  std::size_t live_payload_bytes_ = 0;
+  std::size_t touched_chunks_ = 0;
+  std::size_t reclaiming_chunks_ = 0;
+  std::size_t peak_touched_chunks_ = 0;
+  std::uint64_t reclaim_attempts_ = 0;
+  std::uint64_t reclaim_failures_ = 0;
+  OperationStats put_work_, reclaim_work_;
   std::atomic<bool> hand_back_failed_logged_{false};
 };
 

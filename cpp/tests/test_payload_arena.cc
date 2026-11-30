@@ -9,6 +9,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstdint>
 #include <deque>
 #include <optional>
@@ -271,4 +272,129 @@ TEST(PayloadArena, CanPutIsPureAndUsesCurrentOrLowestFreeChunk) {
   PayloadArena none(0, kChunk, 2);
   EXPECT_FALSE(none.CanPut(1));
   EXPECT_FALSE(none.Put("x"));
+}
+
+TEST(PayloadArena, MemoryTracksRecordMoves) {
+  PayloadArena arena(3 * kChunk, kChunk, 1);
+  auto a = arena.Put(std::string(100, 'a'));
+  auto b = arena.Put(std::string(200, 'b'));
+  ASSERT_TRUE(a && b);
+  const auto base = arena.memory().base_address;
+  EXPECT_EQ(base, reinterpret_cast<std::uintptr_t>(a->bytes().data()));
+  EXPECT_EQ(base + 100,
+            reinterpret_cast<std::uintptr_t>(b->bytes().data()));
+  EXPECT_EQ(arena.memory().live_payload_bytes, 300u);
+  Record moved = std::move(*a);
+  a.reset();
+  EXPECT_EQ(arena.memory().live_payload_bytes, 300u);
+  moved = std::move(*b); // Frees only the first record.
+  b.reset();
+  EXPECT_EQ(arena.memory().live_payload_bytes, 200u);
+  EXPECT_FALSE(moved.Release()); // Resident chunk needs no handback.
+  EXPECT_EQ(arena.memory().live_payload_bytes, 0u);
+  EXPECT_FALSE(moved.Release());
+  EXPECT_EQ(arena.memory().touched_chunk_bytes, kChunk);
+  EXPECT_EQ(arena.memory().peak_touched_chunk_bytes, kChunk);
+  EXPECT_EQ(arena.memory().reclaim_attempts, 0u);
+  EXPECT_EQ(arena.memory().base_address, base);
+}
+
+TEST(PayloadArena, MemoryTracksReclaimOutcome) {
+  PayloadArena arena(3 * kChunk, kChunk, 1);
+  auto a = arena.Put(std::string(kChunk, 'a'));
+  auto b = arena.Put(std::string(kChunk, 'b'));
+  auto c = arena.Put(std::string(kChunk, 'c'));
+  ASSERT_TRUE(a && b && c);
+  EXPECT_EQ(arena.memory().capacity_bytes, 3 * kChunk);
+  EXPECT_EQ(arena.memory().live_payload_bytes, 3 * kChunk);
+  EXPECT_EQ(arena.memory().peak_touched_chunk_bytes, 3 * kChunk);
+  a.reset();
+  auto failed = b->Release();
+  ASSERT_TRUE(failed);
+  EXPECT_EQ(arena.memory().live_payload_bytes, kChunk);
+  EXPECT_EQ(arena.memory().touched_chunk_bytes, 3 * kChunk);
+  EXPECT_EQ(arena.memory().reclaiming_chunk_bytes, kChunk);
+  arena.CompleteReclaim(std::move(*failed), EIO);
+  EXPECT_EQ(arena.memory().reclaiming_chunk_bytes, 0u);
+  EXPECT_EQ(arena.memory().touched_chunk_bytes, 3 * kChunk);
+  EXPECT_EQ(arena.memory().reclaim_failures, 1u);
+  auto completed = c->Release();
+  ASSERT_TRUE(completed);
+  EXPECT_EQ(arena.memory().live_payload_bytes, 0u);
+  EXPECT_EQ(arena.memory().reclaiming_chunk_bytes, kChunk);
+  const int error = completed->Run();
+  ASSERT_EQ(error, 0);
+  arena.CompleteReclaim(std::move(*completed), error);
+  EXPECT_EQ(arena.memory().touched_chunk_bytes, 2 * kChunk);
+  EXPECT_EQ(arena.memory().reclaiming_chunk_bytes, 0u);
+  EXPECT_EQ(arena.memory().peak_touched_chunk_bytes, 3 * kChunk);
+  EXPECT_EQ(arena.memory().reclaim_attempts, 2u);
+  EXPECT_EQ(arena.memory().reclaim_failures, 1u);
+}
+
+TEST(PayloadArena, RefusedPutDoesNotCountMemory) {
+  PayloadArena arena(kChunk, kChunk, 1);
+  EXPECT_FALSE(arena.Put(""));
+  EXPECT_FALSE(arena.Put(std::string(kChunk + 1, 'x')));
+  EXPECT_EQ(arena.memory().live_payload_bytes, 0u);
+  EXPECT_EQ(arena.memory().touched_chunk_bytes, 0u);
+  EXPECT_EQ(arena.memory().peak_touched_chunk_bytes, 0u);
+  PayloadArena none(0, kChunk, 1);
+  EXPECT_FALSE(none.Put("x"));
+  EXPECT_EQ(none.memory().capacity_bytes, 0u);
+  EXPECT_EQ(none.memory().base_address, 0u);
+}
+
+TEST(PayloadArena, PutWorkCountsEveryAttempt) {
+  PayloadArena arena(2 * kChunk, kChunk, 1);
+  auto record = arena.Put("actual bytes");
+  ASSERT_TRUE(record);
+  EXPECT_EQ(record->bytes(), "actual bytes");
+  EXPECT_FALSE(arena.Put(""));
+  EXPECT_FALSE(arena.Put(std::string(kChunk + 1, 'x')));
+  const auto work = arena.memory().put;
+  EXPECT_TRUE(work.valid);
+  EXPECT_EQ(work.in_flight, 0u);
+  EXPECT_EQ(work.calls, 3u);
+  EXPECT_EQ(work.requested_bytes, 12u + kChunk + 1);
+  EXPECT_EQ(work.completed_bytes, 12u);
+  EXPECT_GT(work.wall_ns, 0u);
+  EXPECT_GT(work.cpu_ns, 0u);
+  PayloadArena none(0, kChunk, 1);
+  EXPECT_FALSE(none.Put("refused"));
+  EXPECT_EQ(none.memory().put.calls, 1u);
+  EXPECT_EQ(none.memory().put.requested_bytes, 7u);
+  EXPECT_EQ(none.memory().put.completed_bytes, 0u);
+}
+
+TEST(PayloadArena, ReclaimWorkMovesAndMergesOnce) {
+  PayloadArena arena(3 * kChunk, kChunk, 1);
+  auto resident = arena.Put(std::string(kChunk, 'a'));
+  auto first = arena.Put(std::string(kChunk, 'b'));
+  auto second = arena.Put(std::string(kChunk, 'c'));
+  ASSERT_TRUE(resident && first && second);
+  auto one = first->Release();
+  auto two = second->Release();
+  ASSERT_TRUE(one && two);
+  EXPECT_EQ(arena.memory().reclaim.calls, 0u);
+  EXPECT_EQ(one->Run(), 0);
+  PayloadArena::Reclaim moved(std::move(*one));
+  one.reset();
+  EXPECT_EQ(arena.memory().reclaim.calls, 0u);
+  EXPECT_EQ(two->Run(), 0);
+  arena.CompleteReclaim(std::move(moved), 0);
+  EXPECT_EQ(arena.memory().reclaim.calls, 1u);
+  arena.CompleteReclaim(std::move(*two), 0);
+  const auto work = arena.memory().reclaim;
+  EXPECT_TRUE(work.valid);
+  EXPECT_EQ(work.calls, 2u);
+  EXPECT_EQ(work.requested_bytes, 2 * kChunk);
+  EXPECT_EQ(work.completed_bytes, 2 * kChunk);
+  EXPECT_EQ(arena.memory().reclaim_attempts, 2u);
+  EXPECT_EQ(resident->bytes(), std::string(kChunk, 'a'));
+  // Record destruction takes the same Run/Complete path without ReleaseFront.
+  first = arena.Put(std::string(kChunk, 'd'));
+  ASSERT_TRUE(first);
+  first.reset();
+  EXPECT_EQ(arena.memory().reclaim.calls, 3u);
 }

@@ -68,6 +68,7 @@ add_library(visio_schema STATIC
   src/mcap/writer/record.cc
   src/mcap/writer/continuation.cc
   src/mcap/writer_endpoint.cc
+  src/mcap/writer_endpoint_start.cc
   src/mcap/payload_arena.cc
   src/mcap/span_readback.cc
   src/mcap/part_readback_file.cc
@@ -206,11 +207,13 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT CMAKE_CROSSCOMPILI
 
     # Keep the actual arena syscall wrapper out of all other test targets.
     add_executable(visio_schema_mcap_arena_boundary_tests
-      tests/test_mcap_arena_boundary.cc tests/mcap_arena_boundary.cc)
+      tests/test_mcap_arena_boundary.cc tests/mcap_arena_boundary.cc
+      tests/test_mcap_memory.cc tests/test_prepared_writer.cc
+      tests/test_write_work.cc)
     target_include_directories(visio_schema_mcap_arena_boundary_tests PRIVATE
       "${MCAP_INCLUDE_DIR}")
     target_link_libraries(visio_schema_mcap_arena_boundary_tests PRIVATE
-      visio_schema GTest::gtest_main pthread)
+      visio_schema GTest::gtest_main pthread ${CMAKE_DL_LIBS})
     target_link_options(visio_schema_mcap_arena_boundary_tests PRIVATE
       -Wl,--wrap=madvise -Wl,--wrap=pthread_cond_wait)
     gtest_discover_tests(visio_schema_mcap_arena_boundary_tests

@@ -2,6 +2,7 @@
 
 #include <sys/mman.h>
 
+#include <algorithm>
 #include <cassert>
 #include <cerrno>
 #include <cstring>
@@ -33,7 +34,7 @@ void PayloadArena::Record::Reset() noexcept {
 
 std::optional<PayloadArena::Reclaim> PayloadArena::Record::Release() noexcept {
   auto* arena = std::exchange(arena_, nullptr);
-  return arena ? arena->Free(offset_) : std::nullopt;
+  return arena ? arena->Free(offset_, size_) : std::nullopt;
 }
 
 std::string_view PayloadArena::Record::bytes() const {
@@ -67,6 +68,7 @@ PayloadArena::~PayloadArena() {
 
 std::optional<PayloadArena::Record> PayloadArena::Put(std::string_view bytes) {
   const std::size_t len = bytes.size();
+  OperationScope work(put_work_, len);
   const auto next = ChooseChunk(len);
   if (next == kNoChunk) return std::nullopt;
   if (next != current_) {
@@ -77,7 +79,12 @@ std::optional<PayloadArena::Record> PayloadArena::Put(std::string_view bytes) {
   std::memcpy(base_ + offset, bytes.data(), len);
   fill_ += len;
   ++live_[current_];
+  live_payload_bytes_ += len;
+  if (residency_[current_] == Residency::Untouched)
+    ++touched_chunks_;
+  peak_touched_chunks_ = std::max(peak_touched_chunks_, touched_chunks_);
   residency_[current_] = Residency::Touched;
+  work.Completed(len);
   return Record(this, offset, len);
 }
 
@@ -91,7 +98,9 @@ std::size_t PayloadArena::ChooseChunk(std::size_t size) const {
   return LowestFreeChunk();
 }
 
-std::optional<PayloadArena::Reclaim> PayloadArena::Free(std::size_t offset) {
+std::optional<PayloadArena::Reclaim> PayloadArena::Free(std::size_t offset,
+                                                        std::size_t size) {
+  live_payload_bytes_ -= size;
   const std::size_t chunk = offset / chunk_bytes_;
   if (--live_[chunk] != 0) return std::nullopt;
   // Emptied, the current chunk fills again from its start, unless it lies
@@ -104,6 +113,8 @@ std::optional<PayloadArena::Reclaim> PayloadArena::Free(std::size_t offset) {
   }
   if (chunk < resident_chunks_) return std::nullopt;
   residency_[chunk] = Residency::Reclaiming;
+  ++reclaiming_chunks_;
+  ++reclaim_attempts_;
   return Reclaim(this, chunk);
 }
 
@@ -117,9 +128,12 @@ std::size_t PayloadArena::LowestFreeChunk() const {
 
 int PayloadArena::Reclaim::Run() const noexcept {
   assert(arena_);
+  OperationScope work(work_, arena_->chunk_bytes_);
   if (::madvise(arena_->base_ + chunk_ * arena_->chunk_bytes_,
-                arena_->chunk_bytes_, MADV_DONTNEED) == 0)
+                arena_->chunk_bytes_, MADV_DONTNEED) == 0) {
+    work.Completed(arena_->chunk_bytes_);
     return 0;
+  }
   const int error = errno;
   if (!arena_->hand_back_failed_logged_.exchange(true))
     log::Write(log::Severity::kWarning,
@@ -132,15 +146,32 @@ int PayloadArena::Reclaim::Run() const noexcept {
 void PayloadArena::CompleteReclaim(Reclaim&& reclaim, int error) {
   assert(reclaim.arena_ == this);
   assert(residency_[reclaim.chunk_] == Residency::Reclaiming);
+  reclaim_work_.Merge(reclaim.work_);
   residency_[reclaim.chunk_] =
       error ? Residency::Touched : Residency::Untouched;
+  --reclaiming_chunks_;
+  if (error)
+    ++reclaim_failures_;
+  else
+    --touched_chunks_;
   reclaim.arena_ = nullptr;
 }
 
 std::size_t PayloadArena::resident_bytes() const {
-  std::size_t n = 0;
-  for (auto state : residency_) n += state != Residency::Untouched;
-  return n * chunk_bytes_;
+  return touched_chunks_ * chunk_bytes_;
+}
+
+PayloadArena::Memory PayloadArena::memory() const {
+  return {capacity(),
+          live_payload_bytes_,
+          resident_bytes(),
+          reclaiming_chunks_ * chunk_bytes_,
+          peak_touched_chunks_ * chunk_bytes_,
+          reclaim_attempts_,
+          reclaim_failures_,
+          put_work_,
+          reclaim_work_,
+          reinterpret_cast<std::uintptr_t>(base_)};
 }
 
 }  // namespace visio_schema::mcap
