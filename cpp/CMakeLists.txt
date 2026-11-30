@@ -76,6 +76,7 @@ add_library(visio_schema STATIC
   src/transport/framing.cc
   src/transport/framed_outbox.cc
   src/transport/framed_fd.cc
+  src/transport/framed_fd_outbound.cc
   src/transport/serial.cc
   src/transport/tcp.cc
 )
@@ -148,9 +149,12 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT CMAKE_CROSSCOMPILI
     tests/test_mcap_readback.cc
     tests/test_mcap_readback_faults.cc
     tests/test_io.cc
+    tests/test_io_work.cc
     tests/test_wake_fd.cc
     tests/test_message_inbox.cc
     tests/test_framed_outbox.cc
+    tests/test_reliable_generation.cc
+    tests/test_drop_evidence.cc
     tests/test_frame_once.cc
     tests/test_topic_match.cc
     tests/test_log.cc
@@ -177,7 +181,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT CMAKE_CROSSCOMPILI
   target_include_directories(visio_schema_tests PRIVATE "${MCAP_INCLUDE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/mcap")
   target_link_libraries(visio_schema_tests
-    PRIVATE visio_schema GTest::gtest GTest::gtest_main)
+    PRIVATE visio_schema GTest::gtest GTest::gtest_main ${CMAKE_DL_LIBS})
   # Path to the committed cross-language byte fixtures (shared with the Python
   # golden-vector test) so the test loads them at runtime.
   target_compile_definitions(visio_schema_tests PRIVATE

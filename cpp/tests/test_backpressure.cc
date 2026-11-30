@@ -169,15 +169,8 @@ TEST(Backpressure, DrainingPeerShedsNothing) {
   ASSERT_GE(a, 0);
   ASSERT_GE(b, 0);
 
-  std::atomic<bool> stop{false};
-  std::thread reader([b = b, &stop] {
-    std::uint8_t buf[4096];
-    while (!stop.load()) {
-      long n = ReadSome(b, buf, sizeof(buf));
-      if (n < 0) break;            // EOF / dead
-      if (n == 0) std::this_thread::sleep_for(1ms);  // would-block: nothing yet
-    }
-  });
+  FramedFdEndpoint peer_owner(b);  // closes after the reader joins
+  DrainingReader reader(b);
 
   // Depth-1024 (bulk) outbox holds the whole 1000-frame flood without shedding,
   // even if the drainer never runs — so "sheds nothing" is deterministic, not a
@@ -193,9 +186,7 @@ TEST(Backpressure, DrainingPeerShedsNothing) {
   EXPECT_EQ(tx.dropped(), 0u);
 
   tx.Stop();
-  stop.store(true);
-  CloseFd(b);
-  reader.join();
+  reader.Stop();
 }
 
 // A draining-but-slow peer forces WriteSome to return EAGAIN, which is the case
@@ -763,20 +754,13 @@ class ProbeEndpoint : public FramedFdEndpoint {
   std::uint64_t accepted() const { return accepted_total(); }
 };
 
-TEST(Backpressure, AcceptedTotalCountsBytesTheFdTook) {
+TEST(Backpressure, AcceptedTotalCountsFdBytes) {
   auto [a, b] = MakeFdPair();
   ASSERT_GE(a, 0);
   ASSERT_GE(b, 0);
 
-  std::atomic<bool> stop{false};
-  std::thread reader([b = b, &stop] {
-    std::uint8_t buf[4096];
-    while (!stop.load()) {
-      long n = ReadSome(b, buf, sizeof(buf));
-      if (n < 0) break;
-      if (n == 0) std::this_thread::sleep_for(1ms);
-    }
-  });
+  FramedFdEndpoint peer_owner(b);  // closes after the reader joins
+  DrainingReader reader(b);
 
   ProbeEndpoint tx(a, WritePolicy::drop_oldest(1024));
   EXPECT_EQ(tx.accepted(), 0u) << "nothing sent yet";
@@ -789,9 +773,7 @@ TEST(Backpressure, AcceptedTotalCountsBytesTheFdTook) {
       << "the fd took the flood but the counter did not move";
 
   tx.Stop();
-  stop.store(true);
-  CloseFd(b);
-  reader.join();
+  reader.Stop();
 }
 
 TEST(ReliableResponses, BackpressureAndDiscardDoNotShedOrThinResponses) {

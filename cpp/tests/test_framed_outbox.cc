@@ -404,3 +404,75 @@ TEST(FramedOutboxShared, BatchAllCoalescesSharedFramesIntoOneWrite) {
   EXPECT_EQ(sink.received, want);
   EXPECT_FALSE(ob.HasPending());
 }
+
+TEST(FramedOutbox, PendingTracksPartialFrame) {
+  FramedOutbox ob(WritePolicy::drop_oldest(8));
+  const auto a = Frame(1, 10), b = Frame(2, 3);
+  ASSERT_TRUE(ob.Enqueue(a.data(), a.size()));
+  FakeSink sink;
+  sink.accept_per_call = 4;
+  ASSERT_TRUE(ob.Drain(sink.fn()));
+  EXPECT_EQ(ob.PendingBytes(), 6u);
+  ASSERT_TRUE(ob.Enqueue(b.data(), b.size()));
+  EXPECT_EQ(ob.PendingBytes(), 9u);
+  ASSERT_TRUE(ob.Drain(sink.fn()));
+  EXPECT_EQ(ob.PendingBytes(), 5u);
+  ob.DiscardQueued();
+  EXPECT_EQ(ob.PendingBytes(), 2u);
+  sink.eagain = true;
+  ASSERT_TRUE(ob.Drain(sink.fn()));
+  EXPECT_EQ(ob.PendingBytes(), 2u);
+  sink.dead = true;
+  EXPECT_FALSE(ob.Drain(sink.fn()));
+  EXPECT_EQ(ob.PendingBytes(), 2u);
+  ob.Clear();
+  EXPECT_EQ(ob.PendingBytes(), 0u);
+}
+
+TEST(FramedOutbox, PendingTracksCommittedBatch) {
+  using namespace std::chrono_literals;
+  FramedOutbox ob(WritePolicy::stale_eviction(1 << 20, 0us));
+  const auto a = Frame(1, 10), b = Frame(2, 20), c = Frame(3, 5);
+  ASSERT_TRUE(ob.Enqueue(a.data(), a.size()));
+  ASSERT_TRUE(ob.Enqueue(b.data(), b.size()));
+  FakeSink sink;
+  sink.accept_per_call = 4;
+  ASSERT_TRUE(ob.Drain(sink.fn()));
+  EXPECT_EQ(ob.PendingBytes(), 26u);
+  ASSERT_TRUE(ob.Enqueue(c.data(), c.size()));
+  EXPECT_EQ(ob.PendingBytes(), 31u);
+  ob.DiscardQueued();
+  EXPECT_EQ(ob.PendingBytes(), 26u);
+  sink.accept_per_call = 0;
+  ASSERT_TRUE(ob.Drain(sink.fn()));
+  EXPECT_EQ(ob.PendingBytes(), 0u);
+}
+
+TEST(FramedOutbox, PendingDuringWrite) {
+  using namespace std::chrono_literals;
+  FramedOutbox ob(WritePolicy::drop_oldest(8));
+  const auto a = Frame(1, 5), b = Frame(2, 3);
+  ASSERT_TRUE(ob.Enqueue(a.data(), a.size()));
+  std::promise<void> writing, release;
+  auto released = release.get_future();
+  auto drain = std::async(std::launch::async, [&] {
+    return ob.Drain([&](const std::uint8_t*, std::size_t) {
+      writing.set_value();
+      released.wait();
+      return 2L;
+    });
+  });
+  const auto entered = writing.get_future().wait_for(2s);
+  const auto initial = ob.PendingBytes();
+  const auto enqueued = ob.Enqueue(b.data(), b.size());
+  const auto queued = ob.PendingBytes();
+  release.set_value();
+  EXPECT_EQ(entered, std::future_status::ready);
+  EXPECT_EQ(initial, 5u);
+  EXPECT_TRUE(enqueued);
+  EXPECT_EQ(queued, 8u);
+  ASSERT_TRUE(drain.get());
+  EXPECT_EQ(ob.PendingBytes(), 6u);
+  ob.Clear();
+  EXPECT_EQ(ob.PendingBytes(), 0u);
+}
