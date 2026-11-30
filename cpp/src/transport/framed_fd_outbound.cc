@@ -215,6 +215,9 @@ Endpoint::SendResult FramedFdEndpoint::EnqueueReliable(const Message& msg) {
 }
 
 void FramedFdEndpoint::Pump() {
+  // Release stale bulk even while another lane owns the wire. Explicit
+  // video flushing retains precedence over policy expiry/drop accounting.
+  if (!bulk_flush_.load(std::memory_order_relaxed)) outbox_.ExpireQueued();
   if (fd_ < 0) return;
   const int fd = fd_;
   long accepted = 0;  // bytes the fd took this pass — feeds stall detection

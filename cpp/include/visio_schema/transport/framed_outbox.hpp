@@ -55,6 +55,9 @@ class FramedOutbox {
   // in-flight frame is owned by the drainer and is never read by the producer.
   bool TryEnqueue(SharedFrame frame, std::size_t queued_byte_limit);
   void DiscardQueued();  // thread-safe; leaves committed bytes intact
+  // Release expired queued data even when a committed write is blocked.
+  // Uses the same age/keyframe/control rules as Drain; never touches commits.
+  void ExpireQueued();
 
   // True iff a frame is committed to the wire but not yet fully written (a
   // partial in_flight_). The owning endpoint uses this to multiplex two outboxes
@@ -101,6 +104,11 @@ class FramedOutbox {
   static std::int64_t SteadyNowUs();
 
  private:
+  bool HasExpiry() const {
+    return policy_.drop == WritePolicy::DropMode::StaleEviction &&
+           policy_.max_age.count() > 0;
+  }
+  void EvictExpiredLocked(std::int64_t now_us);
   struct Entry {
     SharedFrame data;  // shared with sibling sinks; eviction drops a refcount
     std::int64_t enqueue_us;

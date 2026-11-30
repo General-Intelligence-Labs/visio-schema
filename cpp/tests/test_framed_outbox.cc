@@ -476,3 +476,105 @@ TEST(FramedOutbox, PendingDuringWrite) {
   ob.Clear();
   EXPECT_EQ(ob.PendingBytes(), 0u);
 }
+
+
+TEST(FramedOutbox, ExpiresBehindBlockedFrame) {
+  FakeClock clock;
+  auto policy = WritePolicy::stale_eviction(
+      1024, std::chrono::microseconds(1000),
+      WritePolicy::DrainMode::OneAtATime, 2);
+  FramedOutbox outbox(policy, clock.fn());
+  FakeSink sink;
+  sink.accept_per_call = 1;
+  auto committed = Frame(0xA1, 4);
+  ASSERT_TRUE(outbox.Enqueue(committed.data(), committed.size()));
+  ASSERT_TRUE(outbox.Drain(sink.fn()));
+  auto stale = std::make_shared<const std::vector<std::uint8_t>>(8, 0xB2);
+  std::weak_ptr<const std::vector<std::uint8_t>> released = stale;
+  ASSERT_TRUE(outbox.Enqueue(std::move(stale)));
+  auto keyframe = Frame(0xC3, 8);
+  auto control = Frame(0xD4, 1);
+  ASSERT_TRUE(outbox.Enqueue(keyframe.data(), keyframe.size(), true));
+  ASSERT_TRUE(outbox.Enqueue(control.data(), control.size()));
+  clock.us = 1000;
+  outbox.ExpireQueued();
+  sink.eagain = true;
+  ASSERT_TRUE(outbox.Drain(sink.fn()));
+  EXPECT_FALSE(released.expired());
+  clock.us = 1001;
+  outbox.ExpireQueued();
+  sink.eagain = true;
+  ASSERT_TRUE(outbox.Drain(sink.fn()));
+  EXPECT_TRUE(released.expired());
+  EXPECT_EQ(outbox.PendingBytes(), 12u);
+  EXPECT_EQ(outbox.Dropped(), 1u);
+  const auto drop = outbox.TakeDrop();
+  ASSERT_TRUE(drop);
+  EXPECT_EQ(drop->reason,
+            visio_schema::transport::OutboxDrop::Reason::Age);
+  EXPECT_FALSE(drop->has_incoming);
+  sink.accept_per_call = 0;
+  while (outbox.HasPending()) ASSERT_TRUE(outbox.Drain(sink.fn()));
+  auto expected = committed;
+  expected.insert(expected.end(), keyframe.begin(), keyframe.end());
+  expected.insert(expected.end(), control.begin(), control.end());
+  EXPECT_EQ(sink.received, expected);
+}
+
+
+TEST(FramedOutbox, ExpiryPreservesKeyframeAdmission) {
+  FakeClock clock;
+  auto policy = WritePolicy::stale_eviction(
+      20, std::chrono::microseconds(1000),
+      WritePolicy::DrainMode::OneAtATime);
+  FramedOutbox outbox(policy, clock.fn());
+  FakeSink sink;
+  sink.accept_per_call = 1;
+  auto committed = Frame(0xA1, 4);
+  auto keyframe = Frame(0xC3, 8);
+  auto stale = Frame(0xB2, 8);
+  auto fresh = Frame(0xD4, 8);
+  ASSERT_TRUE(outbox.Enqueue(committed.data(), committed.size()));
+  ASSERT_TRUE(outbox.Drain(sink.fn()));
+  ASSERT_TRUE(outbox.Enqueue(keyframe.data(), keyframe.size(), true));
+  ASSERT_TRUE(outbox.Enqueue(stale.data(), stale.size()));
+  clock.us = 1001;
+  outbox.ExpireQueued();
+  sink.eagain = true;
+  ASSERT_TRUE(outbox.Drain(sink.fn()));
+  // Expired data no longer makes the next admission evict its sync point.
+  ASSERT_TRUE(outbox.Enqueue(fresh.data(), fresh.size()));
+  EXPECT_EQ(outbox.Dropped(), 1u);
+  sink.accept_per_call = 0;
+  while (outbox.HasPending()) ASSERT_TRUE(outbox.Drain(sink.fn()));
+  auto expected = committed;
+  expected.insert(expected.end(), keyframe.begin(), keyframe.end());
+  expected.insert(expected.end(), fresh.begin(), fresh.end());
+  EXPECT_EQ(sink.received, expected);
+}
+
+
+TEST(FramedOutbox, AgeCheckedAtPromotion) {
+  FakeClock clock;
+  auto policy = WritePolicy::stale_eviction(
+      1024, std::chrono::microseconds(1000),
+      WritePolicy::DrainMode::OneAtATime);
+  FramedOutbox outbox(policy, clock.fn());
+  FakeSink sink;
+  sink.accept_per_call = 1;
+  auto committed = Frame(0xA1, 4);
+  auto stale = Frame(0xB2, 8);
+  ASSERT_TRUE(outbox.Enqueue(committed.data(), committed.size()));
+  ASSERT_TRUE(outbox.Drain(sink.fn()));
+  ASSERT_TRUE(outbox.Enqueue(stale.data(), stale.size()));
+  clock.us = 999;
+  sink.accept_per_call = 0;
+  const auto finish = [&](const std::uint8_t* bytes, std::size_t size) {
+    const auto result = sink.fn()(bytes, size);
+    clock.us = 1001;
+    return result;
+  };
+  ASSERT_TRUE(outbox.Drain(finish));
+  EXPECT_EQ(sink.received, committed);
+  EXPECT_EQ(outbox.Dropped(), 1u);
+}

@@ -10,6 +10,8 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <future>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -18,6 +20,7 @@
 
 #include "visio_schema/transport/framed_fd.hpp"
 #include "visio_schema/transport/framing.hpp"
+#include "visio_schema/transport/serial.hpp"
 #include "visio_schema/transport/link.hpp"
 #include "visio_schema/transport/write_policy.hpp"
 #include "visio_schema/wire/control.hpp"
@@ -875,4 +878,69 @@ TEST(ReliableResponses, ReopenDropsThePriorPeersResponseAndReportsClosedWhileDow
   ASSERT_EQ(messages.size(), 1u);
   EXPECT_EQ(messages[0].payload, fresh.payload);
   for (int fd : peers) CloseFd(fd);
+}
+
+
+namespace {
+class TickBypassSerial : public visio_schema::transport::SerialEndpoint {
+ public:
+  TickBypassSerial(int fd, WritePolicy policy)
+      : SerialEndpoint([fd] { return fd; }, policy,
+                       [] { return "CONFIGURED"; }),
+        ready_(resume_.get_future().share()) {}
+  ~TickBypassSerial() override { Resume(); Stop(); }
+  using FramedFdEndpoint::accepted_total;
+  std::promise<void> entered;
+  void Resume() {
+    if (!resumed_.exchange(true)) resume_.set_value();
+  }
+
+ protected:
+  // A watchdog override need not call the base Tick.
+  void Tick(std::int64_t) override {
+    if (!accepted_total()) return;
+    if (!noticed_.exchange(true)) entered.set_value();
+    ready_.wait();
+  }
+
+ private:
+  std::promise<void> resume_;
+  std::shared_future<void> ready_;
+  std::atomic<bool> noticed_{false}, resumed_{false};
+};
+}  // namespace
+
+TEST(Backpressure, ExpiresBehindControlOnSerial) {
+  auto [fd, peer] = MakeFdPair();
+  struct ClosePeer {
+    int fd;
+    ~ClosePeer() { CloseFd(fd); }
+  } close_peer{peer};
+  ShrinkBuffers(fd, peer);
+  auto policy = WritePolicy::stale_eviction(
+      1024 * 1024, 1ms, WritePolicy::DrainMode::OneAtATime);
+  TickBypassSerial endpoint(fd, policy);
+  auto paused = endpoint.entered.get_future();
+  endpoint.Start(nullptr, nullptr);
+  auto control = Frame(64 * 1024);
+  control.bulk = false;
+  endpoint.Send(control);
+  ASSERT_EQ(paused.wait_for(2s), std::future_status::ready);
+  ASSERT_GT(endpoint.accepted_total(), 0u);
+  ASSERT_LT(endpoint.accepted_total(), control.framed->size());
+  auto message = Frame(8192);
+  message.no_degrade = true;
+  message.framed =
+      std::make_shared<const std::vector<std::uint8_t>>(8192, 0xB2);
+  std::weak_ptr<const std::vector<std::uint8_t>> released = message.framed;
+  endpoint.Send(message);
+  message.framed.reset();
+  EXPECT_FALSE(released.expired());
+  endpoint.Resume();
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  while (!released.expired() && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(1ms);
+  EXPECT_TRUE(released.expired());
+  EXPECT_GT(endpoint.pending_bytes(), 0u);
+  endpoint.Stop();
 }
