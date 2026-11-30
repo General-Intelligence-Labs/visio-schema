@@ -40,3 +40,4 @@ export type CameraSensor = Message<"visio_schema.v1.control.CameraSensor"> & {
  */
 export const CameraSensorSchema: GenMessage<CameraSensor> = /*@__PURE__*/
   messageDesc(file_visio_schema_v1_control_camera_sensor, 0);
+
