@@ -25,6 +25,7 @@
 #include <memory>
 #include <stdexcept>
 
+#include "visio_schema/transport/drop_evidence.hpp"
 #include "visio_schema/transport/stream_policy.hpp"
 #include "visio_schema/wire/message.hpp"
 #include "visio_schema/wire/time.hpp"
@@ -49,11 +50,18 @@ class Endpoint {
   using InboundFn = std::function<void(Message, Endpoint*)>;
   // Invoked from the endpoint's OWN thread once a fixed link hits EOF.
   using ClosedFn = std::function<void(Endpoint*)>;
+  using DropObserver = std::function<void(const DropNotice&)>;
 
   virtual ~Endpoint() = default;
 
   // Spawn the endpoint's I/O thread. Either callback may be empty.
   virtual void Start(InboundFn on_inbound, ClosedFn on_closed) = 0;
+
+  // Setup-only, before each Start. I/O invokes the passive observer outside
+  // transport locks. It must not acquire the bus dispatch lock, block, or
+  // retain an endpoint/writer owner, or throw. Stop joins it before context
+  // teardown.
+  virtual void SetDropObserver(std::uint64_t, DropObserver) {}
 
   // Thread-safe, non-blocking enqueue for sending (drains on the endpoint's thread).
   virtual void Send(const Message& msg) = 0;
@@ -75,6 +83,14 @@ class Endpoint {
   // the new frame without discarding earlier data; the producer retries later.
   virtual bool SupportsReliable() const { return false; }
   virtual SendResult TrySendReliable(const Message&) { return SendResult::Unsupported; }
+  // Internal finite-transfer identity. Zero means unknown/down/unsupported.
+  // A producer captures once and admits every piece against that same open.
+  // Valid tickets exclude UINT64_MAX (saturation stays diagnostic-only).
+  // Invalid, stale or down tickets return Closed without admitting a frame.
+  virtual std::uint64_t ReliableGeneration() const { return 0; }
+  virtual SendResult TrySendReliableAt(std::uint64_t, const Message&) {
+    return SendResult::Unsupported;
+  }
   // Preserve any partially transmitted COBS frame; discard only queued work.
   virtual void DiscardReliable() {}
 

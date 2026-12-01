@@ -131,6 +131,16 @@ visio_schema.v1.control.FormatStorage.fs_type         max_size:8
 # SetNoticeLang: ISO 639-1 code, possibly with a region subtag ("zh-CN").
 visio_schema.v1.control.SetNoticeLang.lang            max_size:16
 
+# Voice packs use the existing command lane and bounded cached state.
+visio_schema.v1.control.NoticePack.language           max_size:4
+visio_schema.v1.control.NoticePack.version            max_size:65
+visio_schema.v1.control.NoticeState.language          max_size:4
+visio_schema.v1.control.NoticeState.packs             max_count:5
+visio_schema.v1.control.NoticePackCommand.language    max_size:4
+visio_schema.v1.control.NoticePackCommand.version     max_size:65
+visio_schema.v1.control.NoticePackCommand.clip        max_size:48
+visio_schema.v1.control.NoticePackCommand.data        max_size:1024
+
 # SetStreamPolicy: the per-connection delivery filter. Bounded (not FT_POINTER
 # like the result lists) because it rides the inbound Command decode path, which
 # is deliberately malloc-free — same reasoning as SetCalibration's artifacts.
@@ -221,11 +231,12 @@ foxglove.FrameTransform.child_frame_id        max_size:128
 visio_schema.v1.calibration.FiducialCalibration.fiducials max_count:32
 visio_schema.v1.calibration.Fiducial.dictionary max_size:64
 # TactileLayout (glove taxel->hand map): bound the repeated + label fields so the
-# whole message is FT_STATIC (no malloc). points headroom 160 > the glove's 137 taxels.
+# whole message is FT_STATIC (no malloc). Support layouts with up to 784 taxels.
+# The larger struct must be allocated off-stack.
 # precision is an enum (no options). Group.fields reuses foxglove.PackedElementField;
 # bind its name string too (unused elsewhere on-device, like the foxglove types above).
 visio_schema.v1.calibration.TactileLayout.groups          max_count:8
-visio_schema.v1.calibration.TactileLayout.points          max_count:160
+visio_schema.v1.calibration.TactileLayout.points          max_count:784
 visio_schema.v1.calibration.TactileLayout.Group.fields    max_count:4
 visio_schema.v1.calibration.TactileLayout.Point.part      max_size:16
 foxglove.PackedElementField.name                          max_size:16
@@ -364,6 +375,8 @@ visio_schema.v1.service.heartbeat.Heartbeat.camera_sync max_count:8
 
 # Per-board validated capture modes (small bounded allowlist).
 visio_schema.v1.control.DeviceState.supported_video_modes max_count:16
+visio_schema.v1.control.DeviceState.camera_sensors max_count:8
+visio_schema.v1.control.CameraSensor.sensor_model max_size:32
 
 # Authoritative capture state; rig sizes remain bounded on embedded targets.
 visio_schema.v1.sensor.CaptureState.capture_id max_size:64
@@ -414,3 +427,26 @@ visio_schema.v1.sensor.HandPoseFrame.hands max_count:2
 visio_schema.v1.sensor.HandPose.joints max_count:21
 visio_schema.v1.sensor.HandPose.mano_rotations max_count:144
 visio_schema.v1.sensor.HandPose.betas max_count:10
+
+# Required-devices gate (control/required_devices.proto). Bounded inline: the
+# list rides the malloc-free Command decode (SetRequiredDevices) and the
+# DeviceState / CaptureState snapshots. The count is a HARD limit, documented on
+# SetRequiredDevices. Unit headroom: a limb's GILABS-<code8> is 15 chars, a
+# Moxian SN 16, a Vive serial 12.
+visio_schema.v1.control.RequiredDevice.role                  max_size:16
+visio_schema.v1.control.RequiredDevice.side                  max_size:8
+visio_schema.v1.control.RequiredDevice.unit                  max_size:32
+visio_schema.v1.control.RequiredDevices.devices              max_count:16
+visio_schema.v1.control.SetRequiredDevices.required          max_count:16
+visio_schema.v1.sensor.CaptureState.requirements             max_count:16
+visio_schema.v1.sensor.CaptureState.RequirementState.role    max_size:16
+visio_schema.v1.sensor.CaptureState.RequirementState.side    max_size:8
+visio_schema.v1.sensor.CaptureState.RequirementState.unit    max_size:32
+visio_schema.v1.sensor.CaptureState.RequirementState.member  max_size:64
+visio_schema.v1.sensor.CaptureState.RequirementState.detail  max_size:64
+visio_schema.v1.sensor.CaptureState.members                  max_count:16
+visio_schema.v1.sensor.CaptureState.Member.role              max_size:16
+visio_schema.v1.sensor.CaptureState.Member.side              max_size:8
+visio_schema.v1.sensor.CaptureState.Member.unit              max_size:32
+visio_schema.v1.sensor.CaptureState.Member.name              max_size:64
+visio_schema.v1.sensor.CaptureState.Member.detail            max_size:64

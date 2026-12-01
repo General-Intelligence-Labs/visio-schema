@@ -1142,3 +1142,78 @@ TEST(McapWriterSync, PreparedStartOverflowClearsStagingAndRemovesEmptyPart) {
   EXPECT_EQ(PartCount(stem), 0);
   RemoveParts(stem);
 }
+
+TEST(McapWriterSync, PreparedSamplesBeforeIdr) {
+  const std::string stem = "sync_samples_before_idr";
+  RemoveParts(stem);
+  const auto video = VideoChannel(16, "/video");
+  const auto imu = MakeChannel(17, "/imu");
+  const auto audio = NonVideoChannel(18, "/audio", "foxglove.RawAudio");
+  visio_schema::mcap::McapRotationPolicy policy;
+  policy.video_ids = {16};
+  McapWriter writer(TempPath(stem + ".mcap"), 1'000'000, 0, true, 0,
+                    0, {}, {}, {}, {}, policy);
+  writer.ArmStart({42, 7, 60});
+  auto sample = Data(17, "imu-before-video-publication");
+  SetTimestampNs(&sample.timestamp, 1'010'000'000);
+  writer.Write(imu, sample);
+  sample.stream_id = 18;
+  sample.payload = "audio-before-video-publication";
+  SetTimestampNs(&sample.timestamp, 1'020'000'000);
+  writer.Write(audio, sample);
+  EXPECT_GT(writer.rotation_pending_bytes(), 0u);
+  EXPECT_EQ(writer.bytes_written(), 0u);
+  auto idr = VideoMsg(16, "selected-idr", true, 1'000'000'000);
+  idr.sync_point = {42, 7, 60};
+  writer.Write(video, idr);
+  ASSERT_EQ(writer.start_status(), McapWriter::StartStatus::Ready);
+  writer.Close();
+  const auto rows = ContinuationRows(stem);
+  ASSERT_EQ(rows.size(), 3u);
+  EXPECT_EQ(rows[0], "/imu:0:1010000000:imu-before-video-publication");
+  EXPECT_EQ(rows[1], "/audio:0:1020000000:audio-before-video-publication");
+  EXPECT_EQ(rows[2], "/video:0:1000000000:selected-idr");
+  RemoveParts(stem);
+}
+
+TEST(McapWriterSync, PreparedSamplesUseStartDeadline) {
+  const std::string stem = "sync_samples_deadline";
+  RemoveParts(stem);
+  visio_schema::mcap::McapRotationPolicy policy;
+  policy.video_ids = {16};
+  McapWriter writer(TempPath(stem + ".mcap"), 1'000'000, 0, true, 0,
+                    0, {}, {}, {}, {}, policy);
+  writer.ArmStart({42, 7, 60}, std::chrono::seconds(2));
+  const auto deadline = writer.rotation_deadline();
+  writer.Write(MakeChannel(17, "/imu"), Data(17, "retained"));
+  ASSERT_GT(writer.rotation_pending_bytes(), 0u);
+  EXPECT_EQ(writer.rotation_deadline(), deadline);
+  writer.FlushDue();
+  EXPECT_EQ(writer.start_status(), McapWriter::StartStatus::Waiting);
+  writer.Close();
+  EXPECT_EQ(writer.rotation_pending_bytes(), 0u);
+  EXPECT_EQ(PartCount(stem), 0);
+  RemoveParts(stem);
+}
+
+TEST(McapWriterSync, PreparedSamplesOverflowBeforeVideo) {
+  const std::string stem = "sync_samples_overflow";
+  RemoveParts(stem);
+  visio_schema::mcap::McapRotationPolicy policy;
+  policy.video_ids = {16};
+  policy.max_staged_bytes = 4096;
+  McapWriter writer(TempPath(stem + ".mcap"), 1'000'000, 0, true, 0,
+                    0, {}, {}, {}, {}, policy);
+  const auto imu = MakeChannel(17, "/imu");
+  writer.Write(imu, Data(17, "retained"));
+  ASSERT_GT(writer.rotation_pending_bytes(), 0u);
+  writer.Write(imu, Data(17, std::string(4096, 'x')));
+  EXPECT_EQ(writer.start_status(), McapWriter::StartStatus::TimedOut);
+  EXPECT_EQ(writer.rotation_pending_bytes(), 0u);
+  auto idr = VideoMsg(16, "too-late", true, 1'000'000'000);
+  writer.Write(VideoChannel(16, "/video"), idr);
+  writer.Close();
+  EXPECT_EQ(writer.bytes_written(), 0u);
+  EXPECT_EQ(PartCount(stem), 0);
+  RemoveParts(stem);
+}

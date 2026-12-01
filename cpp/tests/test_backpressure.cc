@@ -10,6 +10,8 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <future>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -18,6 +20,7 @@
 
 #include "visio_schema/transport/framed_fd.hpp"
 #include "visio_schema/transport/framing.hpp"
+#include "visio_schema/transport/serial.hpp"
 #include "visio_schema/transport/link.hpp"
 #include "visio_schema/transport/write_policy.hpp"
 #include "visio_schema/wire/control.hpp"
@@ -169,15 +172,8 @@ TEST(Backpressure, DrainingPeerShedsNothing) {
   ASSERT_GE(a, 0);
   ASSERT_GE(b, 0);
 
-  std::atomic<bool> stop{false};
-  std::thread reader([b = b, &stop] {
-    std::uint8_t buf[4096];
-    while (!stop.load()) {
-      long n = ReadSome(b, buf, sizeof(buf));
-      if (n < 0) break;            // EOF / dead
-      if (n == 0) std::this_thread::sleep_for(1ms);  // would-block: nothing yet
-    }
-  });
+  FramedFdEndpoint peer_owner(b);  // closes after the reader joins
+  DrainingReader reader(b);
 
   // Depth-1024 (bulk) outbox holds the whole 1000-frame flood without shedding,
   // even if the drainer never runs — so "sheds nothing" is deterministic, not a
@@ -193,9 +189,7 @@ TEST(Backpressure, DrainingPeerShedsNothing) {
   EXPECT_EQ(tx.dropped(), 0u);
 
   tx.Stop();
-  stop.store(true);
-  CloseFd(b);
-  reader.join();
+  reader.Stop();
 }
 
 // A draining-but-slow peer forces WriteSome to return EAGAIN, which is the case
@@ -763,20 +757,13 @@ class ProbeEndpoint : public FramedFdEndpoint {
   std::uint64_t accepted() const { return accepted_total(); }
 };
 
-TEST(Backpressure, AcceptedTotalCountsBytesTheFdTook) {
+TEST(Backpressure, AcceptedTotalCountsFdBytes) {
   auto [a, b] = MakeFdPair();
   ASSERT_GE(a, 0);
   ASSERT_GE(b, 0);
 
-  std::atomic<bool> stop{false};
-  std::thread reader([b = b, &stop] {
-    std::uint8_t buf[4096];
-    while (!stop.load()) {
-      long n = ReadSome(b, buf, sizeof(buf));
-      if (n < 0) break;
-      if (n == 0) std::this_thread::sleep_for(1ms);
-    }
-  });
+  FramedFdEndpoint peer_owner(b);  // closes after the reader joins
+  DrainingReader reader(b);
 
   ProbeEndpoint tx(a, WritePolicy::drop_oldest(1024));
   EXPECT_EQ(tx.accepted(), 0u) << "nothing sent yet";
@@ -789,9 +776,7 @@ TEST(Backpressure, AcceptedTotalCountsBytesTheFdTook) {
       << "the fd took the flood but the counter did not move";
 
   tx.Stop();
-  stop.store(true);
-  CloseFd(b);
-  reader.join();
+  reader.Stop();
 }
 
 TEST(ReliableResponses, BackpressureAndDiscardDoNotShedOrThinResponses) {
@@ -893,4 +878,69 @@ TEST(ReliableResponses, ReopenDropsThePriorPeersResponseAndReportsClosedWhileDow
   ASSERT_EQ(messages.size(), 1u);
   EXPECT_EQ(messages[0].payload, fresh.payload);
   for (int fd : peers) CloseFd(fd);
+}
+
+
+namespace {
+class TickBypassSerial : public visio_schema::transport::SerialEndpoint {
+ public:
+  TickBypassSerial(int fd, WritePolicy policy)
+      : SerialEndpoint([fd] { return fd; }, policy,
+                       [] { return "CONFIGURED"; }),
+        ready_(resume_.get_future().share()) {}
+  ~TickBypassSerial() override { Resume(); Stop(); }
+  using FramedFdEndpoint::accepted_total;
+  std::promise<void> entered;
+  void Resume() {
+    if (!resumed_.exchange(true)) resume_.set_value();
+  }
+
+ protected:
+  // A watchdog override need not call the base Tick.
+  void Tick(std::int64_t) override {
+    if (!accepted_total()) return;
+    if (!noticed_.exchange(true)) entered.set_value();
+    ready_.wait();
+  }
+
+ private:
+  std::promise<void> resume_;
+  std::shared_future<void> ready_;
+  std::atomic<bool> noticed_{false}, resumed_{false};
+};
+}  // namespace
+
+TEST(Backpressure, ExpiresBehindControlOnSerial) {
+  auto [fd, peer] = MakeFdPair();
+  struct ClosePeer {
+    int fd;
+    ~ClosePeer() { CloseFd(fd); }
+  } close_peer{peer};
+  ShrinkBuffers(fd, peer);
+  auto policy = WritePolicy::stale_eviction(
+      1024 * 1024, 1ms, WritePolicy::DrainMode::OneAtATime);
+  TickBypassSerial endpoint(fd, policy);
+  auto paused = endpoint.entered.get_future();
+  endpoint.Start(nullptr, nullptr);
+  auto control = Frame(64 * 1024);
+  control.bulk = false;
+  endpoint.Send(control);
+  ASSERT_EQ(paused.wait_for(2s), std::future_status::ready);
+  ASSERT_GT(endpoint.accepted_total(), 0u);
+  ASSERT_LT(endpoint.accepted_total(), control.framed->size());
+  auto message = Frame(8192);
+  message.no_degrade = true;
+  message.framed =
+      std::make_shared<const std::vector<std::uint8_t>>(8192, 0xB2);
+  std::weak_ptr<const std::vector<std::uint8_t>> released = message.framed;
+  endpoint.Send(message);
+  message.framed.reset();
+  EXPECT_FALSE(released.expired());
+  endpoint.Resume();
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  while (!released.expired() && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(1ms);
+  EXPECT_TRUE(released.expired());
+  EXPECT_GT(endpoint.pending_bytes(), 0u);
+  endpoint.Stop();
 }
