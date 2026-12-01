@@ -23,7 +23,7 @@ bool McapWriter::ForcedCutDue() const {
 
 std::optional<std::chrono::steady_clock::time_point>
 McapWriter::rotation_deadline() const {
-  if (!staged_.empty())
+  if (!candidate_ids_.empty())
     return candidate_deadline_;
   if (start_status_.load() == StartStatus::Waiting)
     return start_deadline_;
@@ -212,13 +212,16 @@ void McapWriter::WriteContinuation(const Channel &channel,
     }
   }
   if (candidate_ids_.empty()) {
-    if (starting) {
-      if (video)
-        startup_dropped_.fetch_add(1);
+    if (!starting) {
+      WriteRecord(channel, msg);
       return;
     }
-    WriteRecord(channel, msg);
-    return;
+    if (video) {
+      startup_dropped_.fetch_add(1);
+      return;
+    }
+    // Sensor publications can precede the selected IDR's encoded output.
+    // Retain them under the same start deadline and staging limit.
   }
   const std::size_t bytes = sizeof(Pending) + msg.payload.size() +
                             channel.schema.size() + channel.topic.size() +
