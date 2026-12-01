@@ -345,29 +345,20 @@ TEST(PayloadArena, RefusedPutDoesNotCountMemory) {
   EXPECT_EQ(none.memory().base_address, 0u);
 }
 
-TEST(PayloadArena, PutWorkCountsEveryAttempt) {
-  PayloadArena arena(2 * kChunk, kChunk, 1);
+TEST(PayloadArena, RefusalKeepsLivePayload) {
+  PayloadArena arena(3 * kChunk, kChunk, 1);
   auto record = arena.Put("actual bytes");
   ASSERT_TRUE(record);
   EXPECT_EQ(record->bytes(), "actual bytes");
   EXPECT_FALSE(arena.Put(""));
   EXPECT_FALSE(arena.Put(std::string(kChunk + 1, 'x')));
-  const auto work = arena.memory().put;
-  EXPECT_TRUE(work.valid);
-  EXPECT_EQ(work.in_flight, 0u);
-  EXPECT_EQ(work.calls, 3u);
-  EXPECT_EQ(work.requested_bytes, 12u + kChunk + 1);
-  EXPECT_EQ(work.completed_bytes, 12u);
-  EXPECT_GT(work.wall_ns, 0u);
-  EXPECT_GT(work.cpu_ns, 0u);
+  EXPECT_EQ(arena.memory().live_payload_bytes, 12u);
   PayloadArena none(0, kChunk, 1);
   EXPECT_FALSE(none.Put("refused"));
-  EXPECT_EQ(none.memory().put.calls, 1u);
-  EXPECT_EQ(none.memory().put.requested_bytes, 7u);
-  EXPECT_EQ(none.memory().put.completed_bytes, 0u);
+  EXPECT_EQ(none.memory().live_payload_bytes, 0u);
 }
 
-TEST(PayloadArena, ReclaimWorkMovesAndMergesOnce) {
+TEST(PayloadArena, ReclaimMoveKeepsCompletion) {
   PayloadArena arena(3 * kChunk, kChunk, 1);
   auto resident = arena.Put(std::string(kChunk, 'a'));
   auto first = arena.Put(std::string(kChunk, 'b'));
@@ -376,25 +367,20 @@ TEST(PayloadArena, ReclaimWorkMovesAndMergesOnce) {
   auto one = first->Release();
   auto two = second->Release();
   ASSERT_TRUE(one && two);
-  EXPECT_EQ(arena.memory().reclaim.calls, 0u);
+  EXPECT_EQ(arena.memory().reclaiming_chunk_bytes, 2 * kChunk);
   EXPECT_EQ(one->Run(), 0);
   PayloadArena::Reclaim moved(std::move(*one));
   one.reset();
-  EXPECT_EQ(arena.memory().reclaim.calls, 0u);
   EXPECT_EQ(two->Run(), 0);
   arena.CompleteReclaim(std::move(moved), 0);
-  EXPECT_EQ(arena.memory().reclaim.calls, 1u);
+  EXPECT_EQ(arena.memory().reclaiming_chunk_bytes, kChunk);
   arena.CompleteReclaim(std::move(*two), 0);
-  const auto work = arena.memory().reclaim;
-  EXPECT_TRUE(work.valid);
-  EXPECT_EQ(work.calls, 2u);
-  EXPECT_EQ(work.requested_bytes, 2 * kChunk);
-  EXPECT_EQ(work.completed_bytes, 2 * kChunk);
+  EXPECT_EQ(arena.memory().reclaiming_chunk_bytes, 0u);
   EXPECT_EQ(arena.memory().reclaim_attempts, 2u);
+  EXPECT_EQ(arena.memory().reclaim_failures, 0u);
   EXPECT_EQ(resident->bytes(), std::string(kChunk, 'a'));
-  // Record destruction takes the same Run/Complete path without ReleaseFront.
   first = arena.Put(std::string(kChunk, 'd'));
   ASSERT_TRUE(first);
   first.reset();
-  EXPECT_EQ(arena.memory().reclaim.calls, 3u);
+  EXPECT_EQ(arena.memory().reclaim_attempts, 3u);
 }

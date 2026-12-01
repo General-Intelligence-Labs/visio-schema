@@ -103,16 +103,13 @@ bool McapWriterEndpoint::StopFor(std::chrono::milliseconds timeout) {
 }
 
 void McapWriterEndpoint::Finalize() noexcept {
-  OperationStats close;
   try {
-    OperationScope measured(close, 0);
     writer_->Close();
   } catch (...) {
     NoteFailure("finalize failed");
   }
   {
     std::lock_guard<std::mutex> lk(mu_);
-    close_work_.Merge(close);
     finalized_ = true;
   }
   stopped_cv_.notify_all();

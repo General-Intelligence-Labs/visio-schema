@@ -139,12 +139,9 @@ McapWriterEndpoint::Enqueue(const Message& msg) {
 
   const std::size_t len = msg.payload.size();
   bool was_empty = false;
-  const auto admission_begin = ReadOperationStamp();
   {
     std::unique_lock<std::mutex> lk(mu_);
-    OperationScope admission(admission_work_, len, admission_begin);
     if (reclaim_in_flight_ && len > 0 && len <= kArenaChunkBytes) {
-      OperationScope wait(capacity_wait_work_, len);
       cv_.wait(lk, [this, len] {
         return stop_ || !reclaim_in_flight_ || arena_.CanPut(len);
       });
@@ -169,7 +166,6 @@ McapWriterEndpoint::Enqueue(const Message& msg) {
       stat_arena_fallbacks_.fetch_add(1, std::memory_order_relaxed);
     }
     queue_.push_back(std::move(e));
-    admission.Completed(len);
     queue_bytes_ += len;
     peak_held_payload_bytes_ = std::max(
         peak_held_payload_bytes_,
@@ -219,8 +215,8 @@ void McapWriterEndpoint::WriterLoop() {
       // pending_bytes() never pretends the endpoint got lighter at the swap.
       inflight_bytes_.store(queue_bytes_, std::memory_order_relaxed);
       queue_bytes_ = 0;
-      if (batch_.empty() && stop_) break;
-      flush_due_in_flight_ = true;
+      if (batch_.empty() && stop_)
+        break;
     }
     // This is the thread's ENTRY function: an exception leaving it calls
     // std::terminate and takes the whole process down. McapWriter throws when
@@ -229,16 +225,12 @@ void McapWriterEndpoint::WriterLoop() {
     // shed what is queued, leaving Send()/Stop() well-behaved. Storage that
     // refused a write for good sheds the same way. The owner polls
     // write_failed() and stops the recording.
-    OperationStats write, flush_due;
     if (write_failed()) {
       NoteDrop(batch_.size());
     } else {
       try {
-        {
-          OperationScope measured(flush_due, 0);
-          writer_->FlushDue();
-        }
-        DrainBatch(batch_, write);
+        writer_->FlushDue();
+        DrainBatch(batch_);
       } catch (const std::exception& e) {
         NoteFailure(e.what());
         NoteDrop(batch_.size());  // the frame it threw on, and the rest
@@ -253,9 +245,6 @@ void McapWriterEndpoint::WriterLoop() {
     // is.
     {
       std::unique_lock<std::mutex> lk(mu_);
-      write_work_.Merge(write);  // includes a throwing Write
-      flush_due_work_.Merge(flush_due);
-      flush_due_in_flight_ = false;
       while (!batch_.empty()) {
         const auto bytes = batch_.front().size;
         ReleaseFront(batch_, lk);
@@ -293,8 +282,7 @@ void McapWriterEndpoint::NoteFailure(const char* what) noexcept {
 // all of them to a trailing clear() made the queue's byte bound effectively
 // DOUBLE, since Send() may refill the queue to the full bound while the batch
 // just swapped out is still resident.
-void McapWriterEndpoint::DrainBatch(std::deque<Entry>& batch,
-                                    OperationStats& write) {
+void McapWriterEndpoint::DrainBatch(std::deque<Entry> &batch) {
   while (!batch.empty()) {
     // A recording that has ended writes nothing more: the rest are shed,
     // counted, and freed by the caller.
@@ -309,16 +297,9 @@ void McapWriterEndpoint::DrainBatch(std::deque<Entry>& batch,
     if (e.channel) {
       const RecordedMessage m{e.timestamp, e.seq, e.keyframe, PayloadOf(e),
                               e.sync_point};
-      std::uint64_t dt;
-      {
-        OperationScope measured(write, bytes);
-        // Keep the legacy wall window adjacent to the actual call. The new
-        // inclusive scope also contains these two existing clock reads.
-        const std::uint64_t t0 = SteadyNs();
-        writer_->Write(*e.channel, m);
-        dt = SteadyNs() - t0;
-        measured.Completed(bytes);  // normal return, not a storage receipt
-      }
+      const std::uint64_t t0 = SteadyNs();
+      writer_->Write(*e.channel, m);
+      const std::uint64_t dt = SteadyNs() - t0;
       stat_writes_.fetch_add(1, std::memory_order_relaxed);
       stat_blocked_ns_.fetch_add(dt, std::memory_order_relaxed);
       std::uint64_t cur = stat_max_block_ns_.load(std::memory_order_relaxed);
@@ -330,8 +311,6 @@ void McapWriterEndpoint::DrainBatch(std::deque<Entry>& batch,
     }
     {
       std::unique_lock<std::mutex> lk(mu_);
-      write_work_.Merge(write);
-      write = {};
       ReleaseFront(batch, lk);
     }
     inflight_bytes_.fetch_sub(bytes, std::memory_order_relaxed);
@@ -424,23 +403,17 @@ std::optional<McapMemoryStats> McapWriterEndpoint::memory_stats() const {
     return std::nullopt;
   const auto released =
       reclaim_in_flight_ && release_from_queue_ ? release_payload_bytes_ : 0;
-  return McapMemoryStats{
-      SteadyNs(),
-      queue_bytes_ - released,
-      batch_payload_bytes_,
-      release_payload_bytes_,
-      peak_held_payload_bytes_,
-      reclaim_in_flight_,
-      arena_.memory(),
-      stat_arena_fallbacks_.load(std::memory_order_relaxed),
-      admission_work_,
-      capacity_wait_work_,
-      batch_.empty() ? std::make_optional(write_work_) : std::nullopt,
-      batch_.empty() && !flush_due_in_flight_
-          ? std::make_optional(flush_due_work_)
-          : std::nullopt,
-      finalized_ ? std::make_optional(close_work_) : std::nullopt,
-      queue_.size(), batch_.size(), sizeof(Entry)};
+  return McapMemoryStats{SteadyNs(),
+                         queue_bytes_ - released,
+                         batch_payload_bytes_,
+                         release_payload_bytes_,
+                         peak_held_payload_bytes_,
+                         reclaim_in_flight_,
+                         arena_.memory(),
+                         stat_arena_fallbacks_.load(std::memory_order_relaxed),
+                         queue_.size(),
+                         batch_.size(),
+                         sizeof(Entry)};
 }
 
 }  // namespace visio_schema::mcap

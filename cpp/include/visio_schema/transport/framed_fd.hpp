@@ -24,7 +24,6 @@
 
 #include "visio_schema/transport/endpoint.hpp"
 #include "visio_schema/transport/framed_outbox.hpp"
-#include "visio_schema/transport/operation_stats.hpp"
 #include "visio_schema/transport/link.hpp"   // fd I/O helpers + FdFactory
 #include "visio_schema/transport/wake_fd.hpp"  // pollable cross-thread wakeup
 #include "visio_schema/transport/write_policy.hpp"
@@ -148,9 +147,6 @@ class FramedFdEndpoint : public Endpoint {
   void Loop();           // the I/O thread body
   void Pump();           // drain outbox to the fd (I/O thread)
   long PumpTimed();
-  long WriteMeasured(int fd, const std::uint8_t* data, std::size_t size);
-  void BeginWriteWork();
-  void ReportWriteWork() const;
   void ClearTimed();
   struct TimedFrame {
     Message msg;
@@ -263,14 +259,6 @@ class FramedFdEndpoint : public Endpoint {
   // failure. One helper so a third can't forget the latch.
   void ReportClosedOnce();
   bool closed_reported_ = false;
-  // Only the I/O owner writes or reports these. Reset per Loop, not per
-  // reopen. No live getter or lock: final output precedes the owner's exit.
-  struct IoWriteWork {
-    OperationStats operation;
-    std::uint64_t partial_returns = 0, zero_returns = 0, fatal_returns = 0;
-    std::uint64_t begin_ns = 0, open_at_start = 0;
-    bool begin_known = false;
-  } io_write_;
 };
 
 }  // namespace visio_schema::transport

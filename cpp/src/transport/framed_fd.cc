@@ -402,7 +402,6 @@ void FramedFdEndpoint::Loop() {
   // explicitly: whoever attached this link may be real-time, and inheriting
   // that would put preview egress above the encoder it must yield to.
   EnterServiceThread("vs_ep_io", 5);
-  BeginWriteWork();
   while (!stop_.load()) {
     const int fd = fd_;
     pollfd pfds[2];
@@ -430,7 +429,6 @@ void FramedFdEndpoint::Loop() {
     Tick(MonotonicNs());  // reopen / watchdog
   }
   ReportPendingDrop();
-  ReportWriteWork();
 }
 
 bool FramedFdEndpoint::ReadInbound(int fd) {

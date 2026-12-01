@@ -27,8 +27,6 @@
 #include <utility>
 #include <vector>
 
-#include "visio_schema/mcap/operation_stats.hpp"
-
 namespace visio_schema::mcap {
 
 class PayloadArena {
@@ -43,7 +41,6 @@ class PayloadArena {
      std::size_t peak_touched_chunk_bytes = 0;
      std::uint64_t reclaim_attempts = 0;
      std::uint64_t reclaim_failures = 0;
-     OperationStats put, reclaim;
      // Diagnostic identity for joining an OS mapping, not resident bytes.
      std::uintptr_t base_address = 0;
    };
@@ -52,13 +49,11 @@ class PayloadArena {
   // reused.
   class Reclaim {
    public:
-    Reclaim(Reclaim&& other) noexcept
-        : arena_(std::exchange(other.arena_, nullptr)),
-          chunk_(other.chunk_),
-          work_(std::exchange(other.work_, {})) {}
-    Reclaim(const Reclaim&) = delete;
-    Reclaim& operator=(const Reclaim&) = delete;
-    int Run() const noexcept;  // 0 or errno; preserves/logs failures once
+     Reclaim(Reclaim &&other) noexcept
+         : arena_(std::exchange(other.arena_, nullptr)), chunk_(other.chunk_) {}
+     Reclaim(const Reclaim &) = delete;
+     Reclaim &operator=(const Reclaim &) = delete;
+     int Run() const noexcept; // 0 or errno; preserves/logs failures once
 
    private:
     friend class PayloadArena;
@@ -66,7 +61,6 @@ class PayloadArena {
         : arena_(arena), chunk_(chunk) {}
     PayloadArena* arena_;
     std::size_t chunk_;
-    mutable OperationStats work_;  // Run owns it until serialized completion.
   };
 
   // A record's bytes, owned: destroying it frees its place in the arena.
@@ -141,7 +135,6 @@ class PayloadArena {
   std::size_t peak_touched_chunks_ = 0;
   std::uint64_t reclaim_attempts_ = 0;
   std::uint64_t reclaim_failures_ = 0;
-  OperationStats put_work_, reclaim_work_;
   std::atomic<bool> hand_back_failed_logged_{false};
 };
 

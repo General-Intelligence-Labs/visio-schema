@@ -10,18 +10,19 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
-#include <cstdint>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <iostream>
 #include <future>
+#include <iostream>
 #include <map>
 #include <mutex>
 #include <sstream>
 #include <string>
-#include <vector>
+#include <thread>
 #include <utility>
+#include <vector>
 
 #include "active_object_test_util.hpp"
 #include "visio_schema/transport/framed_fd.hpp"
@@ -153,10 +154,6 @@ std::vector<Fields> Rows(const std::string& text) {
   return rows;
 }
 
-std::uint64_t Number(const Fields& row, const char* field) {
-  return std::stoull(row.at(field));
-}
-
 class IoWork : public testing::Test {
  protected:
   void SetUp() override {
@@ -174,53 +171,47 @@ class IoWork : public testing::Test {
     output = testing::internal::GetCapturedStderr();
     return Rows(output);
   }
-  void Check(const Fields& work) {
-    ASSERT_FALSE(trace.overflow);
-    std::uint64_t calls = 0, requested = 0, accepted = 0;
+  struct Counts {
+    std::uint64_t calls = 0, accepted = 0;
     std::uint64_t partial = 0, zero = 0, fatal = 0;
+  };
+  Counts Check() {
+    EXPECT_FALSE(trace.overflow);
+    Counts out;
+    if (trace.overflow) return out;
     for (std::size_t i = 0; i < trace.send_count; ++i) {
       const auto& event = trace.sends[i];
       if (event.result < 0 && event.error == EINTR) continue;
-      ++calls;
-      requested += event.requested;
+      ++out.calls;
       if (event.result > 0) {
-        accepted += event.result;
-        partial += std::size_t(event.result) < event.requested;
+        out.accepted += event.result;
+        out.partial += std::size_t(event.result) < event.requested;
       } else if (event.result == 0 || event.error == EAGAIN ||
                  event.error == EWOULDBLOCK) {
-        ++zero;
+        ++out.zero;
       } else {
-        ++fatal;
+        ++out.fatal;
       }
     }
-    EXPECT_EQ(Number(work, "calls"), calls);
-    EXPECT_EQ(Number(work, "requested_bytes"), requested);
-    EXPECT_EQ(Number(work, "completed_bytes"), accepted);
-    EXPECT_EQ(Number(work, "partial_returns"), partial);
-    EXPECT_EQ(Number(work, "zero_returns"), zero);
-    EXPECT_EQ(Number(work, "fatal_returns"), fatal);
-    EXPECT_EQ(work.at("complete"), "1");
-    EXPECT_EQ(work.at("in_flight"), "0");
-    EXPECT_EQ(work.at("byte_scope"), "framed_input_attempts_fd_acceptance");
-    ASSERT_EQ(trace.cpu_count, calls * 2);
-    std::uint64_t cpu = 0;
-    for (std::size_t i = 0; i < trace.cpu_count; i += 2)
-      cpu += trace.cpu[i + 1] - trace.cpu[i];
-    if (trace.fail_cpu_end) {
-      EXPECT_EQ(work.at("valid"), "0");
-      EXPECT_EQ(Number(work, "cpu_ns"), 0u);
-      EXPECT_EQ(Number(work, "wall_ns"), 0u);
-    } else {
-      EXPECT_EQ(work.at("valid"), "1");
-      EXPECT_EQ(Number(work, "cpu_ns"), cpu);
-    }
+    EXPECT_EQ(trace.cpu_count, 0u);
+    return out;
   }
   Trace trace;
   bool capturing = true;
   std::string output;
 };
 
-TEST_F(IoWork, AllLanesUseActualCalls) {
+TEST_F(IoWork, ClockHookSeesCpuControl) {
+  std::thread worker([] {
+    ::pthread_setname_np(::pthread_self(), "vs_ep_io");
+    timespec stamp{};
+    EXPECT_EQ(::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &stamp), 0);
+  });
+  worker.join();
+  EXPECT_EQ(trace.cpu_count, 1u);
+}
+
+TEST_F(IoWork, AllLanesKeepOrder) {
   auto [sender, peer] = MakeFdPair();
   FramedFdEndpoint peer_owner(peer);
   trace.fd = sender;
@@ -240,16 +231,8 @@ TEST_F(IoWork, AllLanesUseActualCalls) {
   EXPECT_EQ(frames[3].payload, "video");
   endpoint.Stop();
   endpoint.Stop();
-  const auto rows = Finish();
-  ASSERT_EQ(rows.size(), 2u);
-  EXPECT_EQ(rows[0].at("kind"), "header");
-  EXPECT_EQ(rows[0].at("link"), "41");
-  EXPECT_EQ(rows[0].at("open_at_start"), "1");
-  EXPECT_EQ(rows[0].at("open_at_read"), "1");
-  EXPECT_EQ(rows[0].at("range_clocks"), "3");
-  EXPECT_LE(Number(rows[0], "begin_ns"), Number(rows[0], "end_ns"));
-  EXPECT_EQ(rows[0].at("tid"), rows[1].at("tid"));
-  Check(rows[1]);
+  EXPECT_TRUE(Finish().empty());
+  EXPECT_GT(Check().accepted, 0u);
 }
 
 TEST_F(IoWork, PartialAndZeroKeepFrameOrder) {
@@ -274,11 +257,10 @@ TEST_F(IoWork, PartialAndZeroKeepFrameOrder) {
   EXPECT_EQ(frames[0].payload, video);
   EXPECT_EQ(frames[1].payload, "control");
   endpoint.Stop();
-  const auto rows = Finish();
-  ASSERT_EQ(rows.size(), 2u);
-  EXPECT_GT(Number(rows[1], "partial_returns"), 0u);
-  EXPECT_GT(Number(rows[1], "zero_returns"), 0u);
-  Check(rows[1]);
+  EXPECT_TRUE(Finish().empty());
+  const auto calls = Check();
+  EXPECT_GT(calls.partial, 0u);
+  EXPECT_GT(calls.zero, 0u);
 }
 
 TEST_F(IoWork, EintrIsInsideOneCall) {
@@ -293,11 +275,9 @@ TEST_F(IoWork, EintrIsInsideOneCall) {
   ASSERT_EQ(frames.size(), 1u);
   EXPECT_EQ(frames[0].payload, "retry exactly once");
   endpoint.Stop();
-  const auto rows = Finish();
-  ASSERT_EQ(rows.size(), 2u);
+  EXPECT_TRUE(Finish().empty());
   ASSERT_TRUE(trace.interrupted);
-  EXPECT_EQ(trace.send_count, Number(rows[1], "calls") + 1);
-  Check(rows[1]);
+  EXPECT_EQ(trace.send_count, Check().calls + 1);
 }
 
 TEST_F(IoWork, ClockFailureKeepsTheBytes) {
@@ -312,9 +292,8 @@ TEST_F(IoWork, ClockFailureKeepsTheBytes) {
   ASSERT_EQ(frames.size(), 1u);
   EXPECT_EQ(frames[0].payload, "clock failure");
   endpoint.Stop();
-  const auto rows = Finish();
-  ASSERT_EQ(rows.size(), 2u);
-  Check(rows[1]);
+  EXPECT_TRUE(Finish().empty());
+  EXPECT_GT(Check().accepted, 0u);
 }
 
 TEST_F(IoWork, FatalWriteStillClosesOnce) {
@@ -327,11 +306,10 @@ TEST_F(IoWork, FatalWriteStillClosesOnce) {
   endpoint.Start({}, collector.on_closed());
   ASSERT_TRUE(collector.wait_closed());
   endpoint.Stop();
-  const auto rows = Finish();
-  ASSERT_EQ(rows.size(), 2u);
-  EXPECT_EQ(Number(rows[1], "fatal_returns"), 1u);
-  EXPECT_EQ(Number(rows[1], "completed_bytes"), 0u);
-  Check(rows[1]);
+  EXPECT_TRUE(Finish().empty());
+  const auto calls = Check();
+  EXPECT_EQ(calls.fatal, 1u);
+  EXPECT_EQ(calls.accepted, 0u);
 }
 
 TEST_F(IoWork, ZeroCallsAreKnown) {
@@ -341,13 +319,10 @@ TEST_F(IoWork, ZeroCallsAreKnown) {
   FramedFdEndpoint endpoint(sender);
   endpoint.Start({}, {});
   endpoint.Stop();
-  const auto rows = Finish();
-  ASSERT_EQ(rows.size(), 2u);
-  EXPECT_EQ(rows[0].at("link_known"), "0");
-  EXPECT_EQ(Number(rows[1], "calls"), 0u);
-  Check(rows[1]);
+  EXPECT_TRUE(Finish().empty());
+  EXPECT_EQ(Check().calls, 0u);
 }
-TEST_F(IoWork, ReopenKeepsRunCounters) {
+TEST_F(IoWork, ReopenKeepsDelivery) {
   auto [first, peer] = MakeFdPair();
   FramedFdEndpoint peer_owner(peer);
   std::promise<int> next_peer;
@@ -376,15 +351,11 @@ TEST_F(IoWork, ReopenKeepsRunCounters) {
   ASSERT_EQ(frames.size(), 1u);
   EXPECT_EQ(frames[0].payload, "after");
   endpoint.Stop();
-  const auto rows = Finish();
-  ASSERT_EQ(rows.size(), 2u);
-  EXPECT_EQ(rows[0].at("open_at_start"), "1");
-  EXPECT_EQ(rows[0].at("open_at_read"), "2");
-  EXPECT_GE(Number(rows[1], "calls"), 2u);
-  Check(rows[1]);
+  EXPECT_TRUE(Finish().empty());
+  EXPECT_GE(Check().calls, 2u);
 }
 
-TEST_F(IoWork, StopStartBeginsNewRun) {
+TEST_F(IoWork, StopStartKeepsDelivery) {
   std::array<std::promise<int>, 2> peers;
   std::array<std::future<int>, 2> ready{peers[0].get_future(),
                                         peers[1].get_future()};
@@ -414,12 +385,8 @@ TEST_F(IoWork, StopStartBeginsNewRun) {
     ASSERT_EQ(frames.size(), 1u);
     EXPECT_EQ(frames[0].payload, run ? "second" : "first");
     endpoint.Stop();
-    const auto rows = Finish();
-    ASSERT_EQ(rows.size(), 2u);
-    EXPECT_EQ(rows[0].at("link"), "53");
-    EXPECT_EQ(Number(rows[0], "open_at_read"), run + 1);
-    EXPECT_GE(Number(rows[1], "calls"), 1u);
-    Check(rows[1]);
+    EXPECT_TRUE(Finish().empty());
+    EXPECT_GE(Check().calls, 1u);
   }
 }
 }  // namespace

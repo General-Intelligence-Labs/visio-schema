@@ -1,9 +1,5 @@
-#include <limits>
 #include <cerrno>
-#if defined(__linux__)
-#include <sys/syscall.h>
-#include <unistd.h>
-#endif
+#include <limits>
 #include <utility>
 
 #include "visio_schema/log.hpp"
@@ -13,78 +9,6 @@
 #include "visio_schema/wire/time.hpp"
 
 namespace visio_schema::transport {
-
-void FramedFdEndpoint::BeginWriteWork() {
-  io_write_ = {};
-  io_write_.open_at_start = open_generation_;
-  io_write_.begin_known =
-      ReadOperationClock(CLOCK_MONOTONIC, io_write_.begin_ns);
-}
-
-long FramedFdEndpoint::WriteMeasured(int fd, const std::uint8_t* data,
-                                     std::size_t size) {
-  long result;
-  {
-    OperationScope measured(io_write_.operation, size);
-    result = WriteSome(fd, data, size);
-    if (result > 0) measured.Completed(static_cast<std::uint64_t>(result));
-  }
-  auto& work = io_write_.operation;
-  if (result < 0)
-    work.Add(io_write_.fatal_returns, 1);
-  else if (result == 0)
-    work.Add(io_write_.zero_returns, 1);
-  else if (static_cast<std::size_t>(result) < size)
-    work.Add(io_write_.partial_returns, 1);
-  return result;
-}
-
-void FramedFdEndpoint::ReportWriteWork() const {
-  using ull = unsigned long long;
-  const int saved_errno = errno;
-  std::uint64_t end_ns = 0;
-  const bool end_known = ReadOperationClock(CLOCK_MONOTONIC, end_ns);
-#if defined(__linux__)
-  const long tid = ::syscall(SYS_gettid);
-  const int tid_error = tid > 0 ? 0 : errno;
-#else
-  const long tid = -1;
-  const int tid_error = ENOTSUP;
-#endif
-  const auto thread = tid > 0 ? static_cast<ull>(tid) : 0;
-  const auto link = static_cast<ull>(diagnostic_link_id_);
-  // Exactly two final rows per normally exiting I/O run. Every WriteSome
-  // call is counted; this caller bound bypasses a second format-site limit.
-  // Missing final rows (still alive, killed, exception) are not measured zero.
-  log::WriteSampled(
-      log::Severity::kInfo,
-      "[LEDGER] io_write kind=header link=%llu link_known=%d "
-      "tid=%llu tid_known=%d tid_error=%d open_at_start=%llu "
-      "open_at_read=%llu begin_ns=%llu end_ns=%llu range_clocks=%u "
-      "scope=io_run_including_reopens",
-      link, diagnostic_link_id_ != 0, thread, tid > 0, tid_error,
-      static_cast<ull>(io_write_.open_at_start),
-      static_cast<ull>(open_generation_), static_cast<ull>(io_write_.begin_ns),
-      static_cast<ull>(end_ns),
-      unsigned(io_write_.begin_known) | (unsigned(end_known) << 1));
-  const auto& work = io_write_.operation;
-  log::WriteSampled(
-      log::Severity::kInfo,
-      "[LEDGER] io_write kind=work link=%llu tid=%llu op=write_some "
-      "measured=1 valid=%d complete=1 in_flight=%llu calls=%llu "
-      "requested_bytes=%llu completed_bytes=%llu partial_returns=%llu "
-      "zero_returns=%llu fatal_returns=%llu wall_ns=%llu cpu_ns=%llu "
-      "byte_scope=framed_input_attempts_fd_acceptance "
-      "scope=io_run_including_reopens inclusive=1",
-      link, thread, work.valid, static_cast<ull>(work.in_flight),
-      static_cast<ull>(work.calls), static_cast<ull>(work.requested_bytes),
-      static_cast<ull>(work.completed_bytes),
-      static_cast<ull>(io_write_.partial_returns),
-      static_cast<ull>(io_write_.zero_returns),
-      static_cast<ull>(io_write_.fatal_returns), static_cast<ull>(work.wall_ns),
-      static_cast<ull>(work.cpu_ns));
-  errno = saved_errno;
-}
 
 void FramedFdEndpoint::SetDropObserver(std::uint64_t link_id,
                                        DropObserver observer) {
@@ -167,7 +91,7 @@ long FramedFdEndpoint::PumpTimed() {
     f.bytes = EncodeFramed(f.msg);
   }
   const long n =
-      WriteMeasured(fd_, f.bytes.data() + f.offset, f.bytes.size() - f.offset);
+      WriteSome(fd_, f.bytes.data() + f.offset, f.bytes.size() - f.offset);
   if (n <= 0) return n;  // zero-byte retry must get a fresh timestamp
   if (f.offset == 0 && f.sent) f.sent(f.stamp_ns);
   f.offset += static_cast<std::size_t>(n);
@@ -220,15 +144,12 @@ void FramedFdEndpoint::Pump() {
   if (!bulk_flush_.load(std::memory_order_relaxed)) outbox_.ExpireQueued();
   if (fd_ < 0) return;
   const int fd = fd_;
-  long accepted = 0;  // bytes the fd took this pass — feeds stall detection
-  struct WriteContext {
-    FramedFdEndpoint* endpoint;
-    int fd;
-  } context{this, fd};
+  long accepted = 0; // bytes the fd took this pass — feeds stall detection
   // Two references preserve the original std::function small-buffer fit.
-  const auto wr = [&context, &accepted](const std::uint8_t* p, std::size_t n) {
-    const long r = context.endpoint->WriteMeasured(context.fd, p, n);
-    if (r > 0) accepted += r;
+  const auto wr = [&fd, &accepted](const std::uint8_t *p, std::size_t n) {
+    const long r = WriteSome(fd, p, n);
+    if (r > 0)
+      accepted += r;
     return r;
   };
   // Keep draining while the link keeps accepting. A OneAtATime Drain()

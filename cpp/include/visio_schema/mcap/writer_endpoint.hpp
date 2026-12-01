@@ -54,18 +54,6 @@ struct McapMemoryStats {
   bool reclaim_in_flight = false;
   PayloadArena::Memory arena;
   std::uint64_t arena_fallbacks = 0;
-  // Admission includes its capacity wait, Put and inline eviction reclaim.
-  // Values describe this writer's lifetime, including finalization.
-  OperationStats admission, capacity_wait;
-  // Normal-return input payload, not accepted/stored/durable bytes. A pending
-  // batch makes this observation unknown; the final scalar is complete.
-  std::optional<OperationStats> write;
-  // Only the endpoint's outer FlushDue, not the calls nested inside Write.
-  // An active batch/outer call is unknown, including an empty timed batch.
-  std::optional<OperationStats> flush_due;
-  // The final Close includes its nested work; unknown until finalized.
-  // Neither operation takes input bytes or measures durable storage bytes.
-  std::optional<OperationStats> close;
   // Live entry counts/sizeof only; deque storage and allocator overhead
   // remain separate. Neither these nor the arena counters measure RSS.
   std::size_t queued_entries = 0;
@@ -242,7 +230,7 @@ class McapWriterEndpoint : public transport::Endpoint {
   void WriterLoop();
   void Finalize() noexcept;
   void SpawnWorker(bool deferred);            // stop_mu_ and mu_ held
-  void DrainBatch(std::deque<Entry>& batch, OperationStats& write);
+  void DrainBatch(std::deque<Entry> &batch);
   void ReleaseFront(std::deque<Entry>& entries,
                     std::unique_lock<std::mutex>& lock);
   void NoteDrop(std::size_t n);
@@ -287,10 +275,6 @@ class McapWriterEndpoint : public transport::Endpoint {
   bool stop_ = false, finalized_ = false, finalizing_inline_ = false;
   bool deferred_start_ = false;     // guarded by mu_; startup wait only
   bool reclaim_in_flight_ = false;  // writer claim only; guarded by mu_
-  OperationStats admission_work_, capacity_wait_work_;  // guarded by mu_
-  OperationStats write_work_;  // merged only under mu_; no writer owner lease
-  OperationStats flush_due_work_, close_work_;  // merged only under mu_
-  bool flush_due_in_flight_ = false;            // guarded by mu_
   std::thread thread_;
 
   // Bytes of the swapped-out batch not yet written, i.e. taken off queue_

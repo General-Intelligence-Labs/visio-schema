@@ -206,8 +206,6 @@ TEST_F(McapMemory, BlockedWriteKeepsBothQueuesVisible) {
   ASSERT_TRUE(prepared);
   EXPECT_EQ(prepared->queued_payload_bytes, 8 * kPayload);
   EXPECT_EQ(prepared->batch_payload_bytes, 0u);
-  ASSERT_TRUE(prepared->write);
-  EXPECT_EQ(prepared->write->calls, 0u);
   storage->append.Arm();
   writer.Start(nullptr, nullptr);
   ASSERT_TRUE(storage->append.WaitEntered());
@@ -224,7 +222,6 @@ TEST_F(McapMemory, BlockedWriteKeepsBothQueuesVisible) {
             held->queued_payload_bytes + held->batch_payload_bytes);
   EXPECT_GE(held->peak_held_payload_bytes, 8 * kPayload);
   EXPECT_FALSE(held->reclaim_in_flight);
-  EXPECT_FALSE(held->write);  // real Write is blocked in actual Append
   storage->append.Release();
   writer.Stop();
   const auto drained = writer.memory_stats();
@@ -233,11 +230,6 @@ TEST_F(McapMemory, BlockedWriteKeepsBothQueuesVisible) {
   EXPECT_EQ(drained->batch_payload_bytes, 0u);
   EXPECT_EQ(drained->arena.live_payload_bytes, 0u);
   EXPECT_LE(drained->arena.touched_chunk_bytes, 2 * kChunk);
-  ASSERT_TRUE(drained->write);
-  EXPECT_TRUE(drained->write->valid);
-  EXPECT_EQ(drained->write->calls, 10u);
-  EXPECT_EQ(drained->write->requested_bytes, 10 * kPayload);
-  EXPECT_EQ(drained->write->completed_bytes, 10 * kPayload);
   EXPECT_EQ(writer.stats().writes, 10u);
   EXPECT_EQ(writer.stats().dropped, 0u);
 }
@@ -281,13 +273,10 @@ TEST_F(McapMemory, HandbackIsVisibleUntilCompleted) {
               error ? done->arena.reclaim_attempts : 0u);
     EXPECT_EQ(writer.stats().writes, 9u);
     EXPECT_EQ(writer.stats().dropped, 0u);
-    EXPECT_EQ(done->arena.reclaim.calls, probe.calls());
-    EXPECT_EQ(done->arena.reclaim.completed_bytes,
-              error ? 0u : probe.calls() * kChunk);
   }
 }
 
-TEST_F(McapMemory, CapacityWaitKeepsInclusiveWork) {
+TEST_F(McapMemory, CapacityWaitPreservesPayload) {
   // Fill the real 768 KiB MCAP chunk with this fixture's opaque schema so
   // the first Write reaches Append before either resident payload is freed.
   // This tests synchronization and counters, not production memory cost.
@@ -329,43 +318,22 @@ TEST_F(McapMemory, CapacityWaitKeepsInclusiveWork) {
     held = writer.memory_stats();
   }
   ASSERT_TRUE(held);
-  EXPECT_EQ(held->admission.in_flight, 1u);
-  EXPECT_EQ(held->capacity_wait.in_flight, 1u);
-  EXPECT_EQ(held->arena.reclaim.calls, 0u);
   probe.reclaim.Release();
   producer.join();
   writer.Stop();
   const auto done = writer.memory_stats();
   ASSERT_TRUE(done);
-  EXPECT_TRUE(done->admission.valid);
-  EXPECT_TRUE(done->capacity_wait.valid);
-  EXPECT_EQ(done->admission.calls, 7u);
-  EXPECT_EQ(done->admission.requested_bytes, 7 * kPayload);
-  EXPECT_EQ(done->admission.completed_bytes, 7 * kPayload);
-  // Two predicate calls returned immediately; only the third needed a wake.
-  EXPECT_EQ(done->capacity_wait.calls, 3u);
-  EXPECT_EQ(done->capacity_wait.in_flight, 0u);
-  EXPECT_GT(done->capacity_wait.wall_ns, 0u);
-  EXPECT_GE(done->admission.wall_ns, done->capacity_wait.wall_ns);
-  EXPECT_GE(done->admission.cpu_ns, done->capacity_wait.cpu_ns);
-  EXPECT_EQ(done->arena.reclaim.calls, probe.calls());
   EXPECT_EQ(writer.stats().writes + writer.stats().dropped, 7u);
 }
 
-TEST_F(McapMemory, RefusalAndStopKeepAttemptCounts) {
+TEST_F(McapMemory, RefusalAndStopKeepPayload) {
   McapWriterEndpoint writer(path_, resolve_, 0, 0, Policy());
   Send(writer, 0);
   Send(writer, kChunk + 1);
   writer.Stop();
-  Send(writer, 100);  // The original stopped return must still be measured.
+  Send(writer, 100); // The stopped writer must retain no payload.
   const auto stats = writer.memory_stats();
   ASSERT_TRUE(stats);
-  EXPECT_EQ(stats->admission.calls, 3u);
-  EXPECT_EQ(stats->admission.requested_bytes, kChunk + 101);
-  EXPECT_EQ(stats->admission.completed_bytes, kChunk + 1);
-  EXPECT_EQ(stats->arena.put.calls, 2u);
-  EXPECT_EQ(stats->arena.put.requested_bytes, kChunk + 1);
-  EXPECT_EQ(stats->arena.put.completed_bytes, 0u);
   EXPECT_EQ(stats->arena_fallbacks, 1u);
 }
 
@@ -377,33 +345,21 @@ TEST_F(McapMemory, EvictionCountsSynchronousReclaim) {
   const auto queued = writer.memory_stats();
   ASSERT_TRUE(queued);
   EXPECT_EQ(writer.stats().dropped, 3u);
-  EXPECT_EQ(queued->arena.put.calls, 18u);
-  EXPECT_EQ(queued->arena.put.completed_bytes, 18 * kPayload);
-  EXPECT_EQ(queued->arena.reclaim.calls, 1u);
   writer.Stop();
   const auto final = writer.memory_stats();
   ASSERT_TRUE(final);
   // Fifteen live chunks remain: thirteen excess plus the reused third chunk.
-  EXPECT_EQ(final->arena.reclaim.calls, 14u);
-  EXPECT_EQ(final->arena.reclaim.completed_bytes, 14 * kChunk);
-  EXPECT_EQ(final->arena.reclaim.calls, final->arena.reclaim_attempts);
-  EXPECT_TRUE(final->arena.reclaim.valid);
   EXPECT_EQ(writer.stats().writes + writer.stats().dropped, 18u);
 }
 
-TEST_F(McapMemory, RejectedAdmissionIsStillCounted) {
+TEST_F(McapMemory, RejectedAdmissionKeepsPayload) {
   McapWriterEndpoint writer(path_, resolve_, 0, 0,
                             transport::WritePolicy::drop_on_fail(1));
   Send(writer, 20);
   Send(writer, 30);
   const auto stats = writer.memory_stats();
   ASSERT_TRUE(stats);
-  EXPECT_EQ(stats->admission.calls, 2u);
-  EXPECT_EQ(stats->admission.requested_bytes, 50u);
-  EXPECT_EQ(stats->admission.completed_bytes, 20u);
-  EXPECT_EQ(stats->arena.put.calls, 1u);
   EXPECT_EQ(writer.stats().dropped, 1u);
-  EXPECT_TRUE(stats->admission.valid);
 }
 
 TEST_F(McapMemory, EvictionDuringUnlockedReclaim) {
@@ -429,16 +385,13 @@ TEST_F(McapMemory, EvictionDuringUnlockedReclaim) {
   ASSERT_TRUE(held);
   EXPECT_TRUE(held->reclaim_in_flight);
   EXPECT_GE(probe.calls(), 2u);
-  EXPECT_EQ(held->arena.reclaim.calls + 1, probe.calls());
   EXPECT_EQ(held->arena.reclaiming_chunk_bytes, kChunk);
   probe.reclaim.Release();
   writer.Stop();
   const auto done = writer.memory_stats();
   ASSERT_TRUE(done);
-  EXPECT_EQ(done->arena.reclaim.calls, probe.calls());
   EXPECT_EQ(done->arena.reclaiming_chunk_bytes, 0u);
   EXPECT_EQ(done->arena.live_payload_bytes, 0u);
-  EXPECT_TRUE(done->arena.reclaim.valid);
   EXPECT_EQ(writer.stats().writes + writer.stats().dropped, 22u);
 }
 
@@ -455,10 +408,6 @@ TEST_F(McapMemory, ReclaimErrorPreservesErrno) {
   EXPECT_EQ(errno, EIO);
   arena.CompleteReclaim(std::move(*ticket), EIO);
   const auto stats = arena.memory();
-  EXPECT_EQ(stats.reclaim.calls, 1u);
-  EXPECT_EQ(stats.reclaim.requested_bytes, kChunk);
-  EXPECT_EQ(stats.reclaim.completed_bytes, 0u);
   EXPECT_EQ(stats.reclaim_failures, 1u);
-  EXPECT_TRUE(stats.reclaim.valid);
 }
 } // namespace

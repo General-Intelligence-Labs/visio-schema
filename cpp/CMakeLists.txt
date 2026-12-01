@@ -146,7 +146,6 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT CMAKE_CROSSCOMPILI
     tests/test_mcap_writer_endpoint.cc
     tests/test_mcap_writer_endpoint_arena.cc
     tests/test_payload_arena.cc
-    tests/test_operation_stats.cc
     tests/test_mcap_readback.cc
     tests/test_mcap_readback_faults.cc
     tests/test_io.cc
