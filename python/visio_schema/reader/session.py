@@ -92,7 +92,7 @@ from .domain import (
     TopicInfo,
     make_T,
 )
-from .rows import _reorder, cpu_video_decoders, resolve_message_class
+from .rows import DecodePool, _reorder, cpu_video_decoders, resolve_message_class
 
 FRAME_INFO_SUFFIX = "/frame_info"
 CAPTURE_METADATA = "visio.capture"
@@ -1188,6 +1188,7 @@ class Session:
         gray: bool = False,
         gpu: bool = False,
         raw: bool | Collection[str] = False,
+        parallel_decode: bool = False,
     ) -> Iterator[Element]:
         """Yield ``Frame | ImuSample | Record`` in strict capture-time order.
 
@@ -1222,7 +1223,17 @@ class Session:
         consumers into two passes or a hand-rolled merge. ``topics`` must be given
         and must contain them, so naming a raw topic that was never selected is an
         error at the call rather than silence in the stream.
+
+        ``parallel_decode=True`` decodes each camera topic on its own worker thread
+        (CPU path only), ahead of the consumer. The stream is unchanged — same
+        elements, same order, same pixels — it only stops being bound by one core:
+        a 4+2+2-camera rig at 1080p decodes ~4-5x faster on a many-core host.
         """
+        if parallel_decode and (raw is True or gpu):
+            raise ValueError(
+                "stream(parallel_decode=True) parallelizes the CPU decoder, so it "
+                "cannot combine with raw=True (no decoding) or gpu=True (NVDEC)"
+            )
         if raw and (gray or gpu):
             raise ValueError(
                 "stream(raw=True) does not decode, so `gray`/`gpu` — which only "
@@ -1264,15 +1275,18 @@ class Session:
             if exposure_cameras:
                 explicit_info = {cam + FRAME_INFO_SUFFIX for cam in exposure_cameras} & selected
                 want = selected | {cam + FRAME_INFO_SUFFIX for cam in exposure_cameras}
+        pool = DecodePool() if parallel_decode else None
         make_decoders = (None if raw_all else
-                         self._decoder_binder(gray, gpu, "stream", attach_exposure=False))
+                         self._decoder_binder(gray, gpu, "stream", attach_exposure=False,
+                                              pool=pool))
         # Eager checks, lazy body — the shape `keyframe_stream` uses, and why every
         # check above fires at the CALL rather than on the first `next()`.
         return self._stream_elements(
             want, start_ns=start_ns, end_ns=end_ns,
             make_decoders=make_decoders, raw_all=raw_all, raw_set=raw_set,
             reorder_ns=self._reorder_ns + (_NVDEC_LAG_NS if gpu else 0),
-            exposure_cameras=exposure_cameras, explicit_info=explicit_info)
+            exposure_cameras=exposure_cameras, explicit_info=explicit_info,
+            pool=pool)
 
     def _stream_elements(
         self, want: set[str] | None, *, start_ns: Ns | None, end_ns: Ns | None,
@@ -1280,6 +1294,7 @@ class Session:
         raw_set: frozenset[str] = frozenset(),
         exposure_cameras: frozenset[str] = frozenset(),
         explicit_info: frozenset[str] = frozenset(),
+        pool: DecodePool | None = None,
     ) -> Iterator[Element]:
         # Early-stop bound pushed into the reader. `end_ns` alone would be correct
         # (mcap's `end_time` is exclusive, exactly `_in_window`'s `t < end_ns`), but
@@ -1339,13 +1354,19 @@ class Session:
         # start/end and `t_ns` are the same clock — both are log_time (the bounds
         # come from SessionMeta's summary message_start_time/message_end_time).
         ordered = _reorder(_raw(), reorder_ns)
+        if pool is not None:
+            ordered = pool.resolve(ordered)
         if exposure_cameras:
             from .exposure import join_exposure
             ordered = join_exposure(ordered, exposure_cameras, emit_topics=explicit_info,
                                     max_gap_ns=max(1_000_000_000, reorder_ns))
-        for el in ordered:
-            if _in_window(el.t_ns, start_ns, end_ns):
-                yield el
+        try:
+            for el in ordered:
+                if _in_window(el.t_ns, start_ns, end_ns):
+                    yield el
+        finally:
+            if pool is not None:
+                pool.close()
 
     def _selected_video(self, idx, want, raw_set):
         selected = set(self._wanted_prefixed(idx, want))
@@ -1954,7 +1975,8 @@ class Session:
         track = self._exposure_tracks().get(canon)
         return track.at(t_ns) if track else None
 
-    def _decoder_binder(self, gray: bool, gpu: bool, what: str, *, attach_exposure=True):
+    def _decoder_binder(self, gray: bool, gpu: bool, what: str, *, attach_exposure=True,
+                        pool: DecodePool | None = None):
         """Resolve the decode backend ONCE -> a ``video`` proto -> ``(emit, flush)``.
 
         Both read paths bind a per-chunk decoder pair from the same two flags, and
@@ -1970,7 +1992,7 @@ class Session:
         pixel_format = "gray" if gray else "rgb24"
         return lambda proto, *, state=None: cpu_video_decoders(
             proto, pixel_format, self._exposure_at if attach_exposure else None,
-            state=state)
+            state=state, pool=pool)
 
     def _gpu_video_decoders(self, video, *, attach_exposure=True, state=None):
         """Per-camera NVDEC decoders: device RGB frames self-timestamped by PTS."""

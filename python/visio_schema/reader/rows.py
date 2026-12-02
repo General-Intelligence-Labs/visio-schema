@@ -26,7 +26,10 @@ exceed the *spread* in delivery latency across topics, not the latency itself.
 from __future__ import annotations
 
 import heapq
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from visio_schema import message_class
@@ -48,6 +51,7 @@ def elements(
     reorder_ns: Ns = 0,
     gray: bool = False,
     adapters: Mapping[str, AdapterFactory] | None = None,
+    parallel_decode: bool = False,
 ) -> Iterator[Element]:
     """Decode ``(Message, Channel)`` rows into `Element`s in ``t_ns`` order.
 
@@ -65,8 +69,14 @@ def elements(
 
     Topics pass through **verbatim** — this layer does not guess at a device prefix.
     Strip one with `strip_device_topic_prefix` in the row source if you need to.
+
+    ``parallel_decode=True`` decodes each camera topic on its own `DecodePool`
+    worker, exactly as `Session.stream(parallel_decode=True)`: the same elements in
+    the same order, no longer bound by one core. It pulls a few frames per topic
+    ahead of the consumer, which on a live source is that much added latency.
     """
-    binder = _binder(gray)
+    pool = DecodePool() if parallel_decode else None
+    binder = _binder(gray, pool)
     built: dict[str, ElementAdapter] = {}
 
     def _adapter(channel: Channel) -> ElementAdapter:
@@ -93,7 +103,14 @@ def elements(
         for adapter in built.values():
             yield from adapter.flush()
 
-    yield from _reorder(_triples(), reorder_ns)
+    ordered = _reorder(_triples(), reorder_ns)
+    if pool is None:
+        yield from ordered
+        return
+    try:
+        yield from pool.resolve(ordered)
+    finally:
+        pool.close()
 
 
 def resolve_message_class(
@@ -140,16 +157,91 @@ def _dynamic_message_class(name: str, data: bytes) -> type:
     return message_factory.GetMessages(list(fds.file), pool=pool)[name]
 
 
-def _binder(gray: bool) -> Callable:
+def _binder(gray: bool, pool: DecodePool | None = None) -> Callable:
     pixel_format = "gray" if gray else "rgb24"
-    return lambda proto: cpu_video_decoders(proto, pixel_format)
+    return lambda proto: cpu_video_decoders(proto, pixel_format, pool=pool)
+
+
+@dataclass(frozen=True, eq=False)
+class PendingFrame:
+    """A camera frame whose decode is running on a `DecodePool` worker.
+
+    Internal to one `Session.stream` call: it rides through the reorder heap in
+    place of the `Frame` it will become, and `DecodePool.resolve` swaps it back
+    before anything outside the reader sees it.
+    """
+
+    topic: str
+    t_ns: Ns
+    future: Future
+    frame_id: str
+    exposure: FrameExposure | None
+
+
+class DecodePool:
+    """One single-thread executor per camera topic, plus an ordered resolver.
+
+    Per-topic FIFO is load-bearing: a decoder carries GOP state, so one topic's
+    access units must be decoded strictly in stream order, while different topics
+    are independent and run concurrently (PyAV releases the GIL while decoding).
+    Output is the synchronous path's output — same frames, same order, same
+    pixels — only the wall clock changes.
+    """
+
+    def __init__(self, lookahead_per_topic: int = 3) -> None:
+        self._executors: dict[str, ThreadPoolExecutor] = {}
+        self._lookahead_per_topic = lookahead_per_topic
+
+    def submit(self, topic: str, fn: Callable, *args) -> Future:
+        ex = self._executors.get(topic)
+        if ex is None:
+            ex = self._executors[topic] = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix=f"decode{topic.replace('/', '-')}")
+        return ex.submit(fn, *args)
+
+    def resolve(self, items: Iterable[Element]) -> Iterator[Element]:
+        """Yield ``items`` in order, waiting on each `PendingFrame`'s decode.
+
+        Pulls ahead until ``lookahead_per_topic`` frames per known topic are in
+        flight, which is what keeps every worker busy; a frame whose decode
+        returned nothing (warm-up, corrupt AU) is dropped, as it would have been.
+        """
+        buf: deque = deque()
+        pending = 0
+        it = iter(items)
+        exhausted = False
+        while True:
+            depth = self._lookahead_per_topic * max(1, len(self._executors))
+            while not exhausted and pending < depth:
+                try:
+                    el = next(it)
+                except StopIteration:
+                    exhausted = True
+                    break
+                buf.append(el)
+                pending += isinstance(el, PendingFrame)
+            if not buf:
+                return
+            el = buf.popleft()
+            if isinstance(el, PendingFrame):
+                pending -= 1
+                img = el.future.result()
+                if img is None:
+                    continue
+                el = Frame(el.topic, el.t_ns, img, el.frame_id, exposure=el.exposure)
+            yield el
+
+    def close(self) -> None:
+        for ex in self._executors.values():
+            ex.shutdown(wait=False, cancel_futures=True)
+        self._executors.clear()
 
 
 def cpu_video_decoders(
     video,
     pixel_format: str = "rgb24",
     exposure_at: Callable[[str, Ns], FrameExposure | None] | None = None,
-    *, state: dict | None = None,
+    *, state: dict | None = None, pool: DecodePool | None = None,
 ) -> tuple[Callable, Callable]:
     """Per-camera PyAV decoders: 1-in-1-out, stamped with the current AU's ``t``.
 
@@ -160,6 +252,12 @@ def cpu_video_decoders(
     ``exposure_at`` is `Session`'s hook for the ``frame_info`` track; a row source
     has no such side channel and leaves it None, which is the same answer a
     recording without the (opt-in, off by default) stream gives.
+
+    ``pool`` moves the decode itself onto that topic's `DecodePool` worker: the
+    element becomes a `PendingFrame` holding the future, and `DecodePool.resolve`
+    turns it back into the identical `Frame` (or drops it, exactly where the
+    synchronous path would have returned nothing) after the reorder heap. Decoder
+    construction, the keyframe gate and the timestamp stay here, in stream order.
     """
     continuation = state is not None
     state = {} if state is None else state
@@ -180,6 +278,12 @@ def cpu_video_decoders(
                 return
             formats[topic] = (video.format, video.frame_id)
             dec = decoders[topic] = HevcDecoder(video.format, pixel_format)
+        if pool is not None:
+            # Copy the AU now: the adapter reuses its parsed proto for the next
+            # message, long before the worker gets to this one.
+            future = pool.submit(topic, dec.decode, bytes(video.data))
+            yield t, t, PendingFrame(topic, t, future, video.frame_id, at(topic, t))
+            return
         img = dec.decode(video.data)
         if img is not None:
             yield t, t, Frame(
