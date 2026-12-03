@@ -68,6 +68,7 @@ from visio_schema.wire.control import DEVICE_INFO as _DEVICE_INFO
 from . import FoxgloveSink, VideoDecodeSink, dial_tcp, run_bridge
 from .discovery import DEFAULT_BUS_PORT, MCAP, USB, DiscoveryService
 from .recording_key import KeyChangeError, command_for, seal_key_change
+from .relay_registry import RelayRegistry
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -362,11 +363,13 @@ class BridgeManager:
         while holding it would deadlock). The idle source rechecks its stop event
         every 0.2 s, so a bounded join suffices once any blocking open has completed."""
         with self._lock:
-            thread, stop = self._thread, self._stop
+            thread, stop, video = self._thread, self._stop, self._video_sink
             self._thread = None
             self._stop = None
         if stop is not None:
             stop.set()
+        if video is not None:
+            video.cancel()
         if thread is not None and thread.is_alive():
             thread.join(timeout=1.5)
         self._fail_pending("device disconnected")   # the connection they'd answer on is gone
@@ -471,11 +474,15 @@ class BridgeManager:
         with self._lock:
             self._video_sink = fox if decode else None
         try:
-            source = ChannelRegistry().resolved(raw_frames())
+            # A TCP relay stays up while its devices/attachments get fresh IDs.
+            registry = ChannelRegistry() if dto["transport"] in (USB, MCAP) else RelayRegistry()
+            source = registry.resolved(raw_frames())
             run_bridge(source, [fox, self._status, self._cmd_sink], derive_tf=True,
                        derive_bitrate=self._bitrate, derive_scene=self._derive_scene,
                        bitrate_window=self._bitrate_window,
                        tactile_range=self._tactile_range, close_sinks=False)
+            if dto["transport"] == MCAP and not stop.is_set() and fox is not self._sink:
+                fox.close(drain=True)
             # run_bridge returned without being stopped → the source ended on its own
             # (a finished replay, or a live link that closed). Report "ended", not a
             # stale "streaming". A supersede/disconnect sets stop, so guard on it.

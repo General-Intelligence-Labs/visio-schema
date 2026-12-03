@@ -533,16 +533,16 @@ def _ns(ts: Timestamp) -> int:
 
 
 class FoxgloveSink:
-    """Publish Messages to a live Foxglove WebSocket server. Each stream_id
-    becomes one protobuf channel built from the resolved Channel; Studio decodes
-    payloads from the schema descriptor — we never parse them here."""
+    """Publish Messages to a live Foxglove WebSocket server. One SDK channel per
+    topic/schema survives wire-ID rebinding; changed schemas replace only their
+    own channel. Studio decodes payloads — we never parse them here."""
 
     def __init__(self, port: int) -> None:
         import foxglove
 
         self._fg = foxglove
         self._server = foxglove.start_server(port=port)
-        self._channels: dict[int, object] = {}
+        self._channels: dict[str, tuple[tuple[str, str, str, bytes], object]] = {}
         # write() (reader thread) and reset() (a device switch) both touch _channels; a
         # bounded overlap is possible mid-switch, so guard it. See BridgeManager.
         self._lock = threading.Lock()
@@ -559,30 +559,32 @@ class FoxgloveSink:
 
     def write(self, msg: Message, ch: Channel) -> None:
         with self._lock:
-            channel = self._channels.get(msg.stream_id)
-            if channel is None:
+            spec = (ch.encoding or "protobuf", ch.schema_name,
+                    ch.schema_encoding or "protobuf", ch.schema)
+            existing = self._channels.get(ch.topic)
+            if existing is None or existing[0] != spec:
+                if existing is not None:
+                    existing[1].close()
                 channel = self._fg.Channel(
                     ch.topic,
-                    message_encoding=ch.encoding or "protobuf",
-                    schema=self._fg.Schema(
-                        name=ch.schema_name,
-                        encoding=ch.schema_encoding or "protobuf",
-                        data=ch.schema,
-                    ),
+                    message_encoding=spec[0],
+                    schema=self._fg.Schema(name=spec[1], encoding=spec[2], data=spec[3]),
                 )
-                self._channels[msg.stream_id] = channel
+                self._channels[ch.topic] = (spec, channel)
+            else:
+                channel = existing[1]
             channel.log(msg.payload, log_time=_ns(msg.timestamp))
 
     def reset(self) -> None:
         """Drop the current device's channels so the next device starts clean —
         used by the ``--serve`` launcher on a device switch, where this one server
         outlives every source. The cached ``foxglove.Channel`` objects are keyed by
-        wire ``stream_id``, which the next device reuses for *different* topics and
-        schemas, so each must be closed and the table cleared (``write`` lazily
+        topic and schema: wire-ID changes alone reuse them within one device,
+        but a device switch must close them and clear the table (``write`` lazily
         recreates them for the new device). ``clear_session()`` then bumps the
         Foxglove session id so connected viewers reset their advertised topics."""
         with self._lock:
-            for channel in self._channels.values():
+            for _spec, channel in self._channels.values():
                 channel.close()
             self._channels.clear()
         self._server.clear_session()
@@ -633,7 +635,7 @@ class _VideoStream:
     device time to wall time; ``skipping`` is keyframe-only catch-up mode)."""
 
     __slots__ = ("base_pts", "base_wall", "channel", "dec", "enc", "hw", "last_emit",
-                 "reformat", "skipping")
+                 "reformat", "skipping", "stopped")
 
     def __init__(self, dec, hw: bool) -> None:
         self.dec = dec
@@ -645,6 +647,7 @@ class _VideoStream:
         self.base_pts = 0.0                   # device time at that baseline
         self.last_emit = 0.0                  # wall clock of the last frame we published
         self.skipping = False                 # decoding keyframes-only to catch up
+        self.stopped = threading.Event()
 
 
 class _VideoWorker(threading.Thread):
@@ -663,6 +666,7 @@ class _VideoWorker(threading.Thread):
         self._q: queue.Queue = queue.Queue(maxsize=sink._QUEUE)
         # NOT self._stop — that name shadows Thread._stop() and breaks join().
         self._stopped = threading.Event()
+        self._finishing = threading.Event()
         self.hw = False                # set once the decoder opens (read by decode_mode)
 
     def submit(self, msg: Message) -> None:
@@ -674,9 +678,31 @@ class _VideoWorker(threading.Thread):
             with contextlib.suppress(queue.Full):
                 self._q.put_nowait(msg)
 
-    def stop(self) -> None:
-        self._stopped.set()
+    def cancel(self) -> None:
+        with self._sink._lock:
+            self._stopped.set()
+            while True:
+                try:
+                    self._q.get_nowait()
+                except queue.Empty:
+                    break
+            self._q.put_nowait(None)
+
+    def stop(self, *, drain: bool = False) -> None:
+        if drain:
+            self._finishing.set()
+        else:
+            self.cancel()
         self.join(timeout=1.5)
+        if self.is_alive():
+            self.cancel()
+            raise RuntimeError(f"video worker did not stop: {self._topic} (stream {self._sid})")
+        with self._sink._lock:
+            while True:
+                try:
+                    self._q.get_nowait()
+                except queue.Empty:
+                    break
 
     def run(self) -> None:
         sink, st, failing = self._sink, None, False
@@ -684,12 +710,17 @@ class _VideoWorker(threading.Thread):
             try:
                 msg = self._q.get(timeout=0.2)
             except queue.Empty:
+                if self._finishing.is_set():
+                    return
                 continue
+            if msg is None:
+                return
             try:
                 cv = CompressedVideo()
                 cv.ParseFromString(msg.payload)
                 if st is None:
                     st = sink._open_stream(self._sid, cv, self._topic)
+                    st.stopped = self._stopped
                     self.hw = st.hw
                 sink._process(st, cv, msg)
                 failing = False
@@ -698,6 +729,8 @@ class _VideoWorker(threading.Thread):
                     failing = True
                     print(f"visio-display: {self._topic}: dropping video frames ({exc})",
                           file=sys.stderr)
+            if self._finishing.is_set() and self._q.empty():
+                return
 
 
 class VideoDecodeSink:
@@ -708,8 +741,9 @@ class VideoDecodeSink:
     ``FoxgloveSink`` only for sessions whose browser can't decode HEVC.
 
     The transport reader thread only ROUTES here: each video stream gets its own
-    :class:`_VideoWorker` thread that owns the decoder+encoder, so the reader never blocks (no
-    USB-read starvation) and cameras transcode in parallel. This is a **live** view, not a complete
+    :class:`_VideoWorker` thread that owns the decoder+encoder, so the reader never blocks on codec
+    work (no USB-read starvation) and cameras transcode in parallel. Only rebinding waits for the
+    retired worker to stop, with a bounded timeout. This is a **live** view, not a complete
     one — it keeps up with real time by dropping frames (rate cap ``_MIN_EMIT_INTERVAL``, plus
     keyframe-only catch-up once decode falls ``_MAX_LAG_S`` behind), never by playing a backlog in
     slow motion. (JPEG, not H.264: mjpeg is intra so it's low-latency and cheap to encode; a full
@@ -727,23 +761,40 @@ class VideoDecodeSink:
         self._down = downstream
         self._workers: dict[int, _VideoWorker] = {}   # source stream_id -> decode/encode thread
         self._raw_streams: set[int] = set()            # sids whose codec we can't decode
+        self._sources: dict[str, int] = {}            # current video source per topic
         self._lock = threading.Lock()
+        # Serialize routing/close without holding the output lock while joining workers.
+        self._route_lock = threading.Lock()
+        self._closed = False
 
     # -- reader thread: route only (never decode here) --------------------- #
     def write(self, msg: Message, ch: Channel) -> None:
-        if ch.schema_name != _VIDEO_SCHEMA:
-            self._down.write(msg, ch)              # /tf, /stats/bitrate, control — untouched
-            return
-        sid = msg.stream_id
-        if sid in self._raw_streams:
-            self._down.write(msg, ch)              # a codec we can't decode → forward raw
-            return
-        w = self._workers.get(sid)
-        if w is None:
-            w = self._route_new(sid, msg, ch)
+        with self._route_lock:
+            if self._closed:
+                raise RuntimeError("video sink is closed")
+            sid = msg.stream_id
+            previous = self._sources.get(ch.topic)
+            if previous is not None and (previous != sid or ch.schema_name != _VIDEO_SCHEMA):
+                worker = self._workers.get(previous)
+                if worker is not None:
+                    worker.stop()
+                    with self._lock:
+                        del self._workers[previous]
+                self._raw_streams.discard(previous)
+                del self._sources[ch.topic]
+            if ch.schema_name != _VIDEO_SCHEMA:
+                self._down.write(msg, ch)              # /tf, /stats/bitrate, control — untouched
+                return
+            self._sources[ch.topic] = sid
+            if sid in self._raw_streams:
+                self._down.write(msg, ch)              # a codec we can't decode → forward raw
+                return
+            w = self._workers.get(sid)
             if w is None:
-                return                             # forwarded raw (unknown/unparseable codec)
-        w.submit(msg)
+                w = self._route_new(sid, msg, ch)
+                if w is None:
+                    return                             # forwarded raw (unknown/unparseable codec)
+            w.submit(msg)
 
     def _route_new(self, sid: int, msg: Message, ch: Channel) -> _VideoWorker | None:
         """First frame of a stream: if we can decode its codec, spawn a worker; otherwise forward
@@ -761,6 +812,8 @@ class VideoDecodeSink:
             self._down.write(msg, ch)
             return None
         with self._lock:
+            if self._closed:
+                raise RuntimeError("video sink is closed")
             w = self._workers.get(sid)
             if w is None:
                 w = _VideoWorker(self, sid, ch.topic)
@@ -805,7 +858,9 @@ class VideoDecodeSink:
         ci.data = data
         out = Message(stream_id=st.channel.id, payload=ci.SerializeToString(), seq=msg.seq)
         out.timestamp.CopyFrom(cv.timestamp)
-        self._down.write(out, st.channel)
+        with self._lock:
+            if not st.stopped.is_set():
+                self._down.write(out, st.channel)
 
     def _pace(self, st: _VideoStream, now: float, pts: float) -> None:
         """Track how far decode has fallen behind real time and, when it can't keep up, tell the
@@ -833,15 +888,38 @@ class VideoDecodeSink:
             return None
         return "hardware" if any(w.hw for w in workers) else "software"
 
-    def close(self) -> None:
+    def cancel(self) -> None:
+        """Fence old output immediately, even while another thread is draining EOF."""
+        with self._lock:
+            self._closed = True
+            workers = list(self._workers.values())
+        for worker in workers:
+            worker.cancel()
+
+    def close(self, *, drain: bool = False) -> None:
         # Stop the per-stream worker threads (they hold PyAV decoders + write to the shared
         # FoxgloveSink) BEFORE the launcher resets/closes that sink on a device switch. The wrapped
         # FoxgloveSink itself is owned by BridgeManager — never close it here.
-        with self._lock:
-            workers = list(self._workers.values())
-            self._workers.clear()
-        for w in workers:
-            w.stop()
+        # Only a natural MCAP EOF drains accepted frames; disconnect/rebinding cancels old output.
+        if not drain:
+            self.cancel()
+        with self._route_lock:
+            self._closed = True
+            with self._lock:
+                workers = list(self._workers.values())
+            errors = []
+            for w in workers:
+                try:
+                    w.stop(drain=drain)
+                except RuntimeError as exc:
+                    errors.append(exc)
+                else:
+                    with self._lock:
+                        del self._workers[w._sid]
+            self._sources.clear()
+            self._raw_streams.clear()
+            if errors:
+                raise RuntimeError("; ".join(str(exc) for exc in errors)) from errors[0]
 
 
 class RerunSink:

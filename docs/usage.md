@@ -70,7 +70,7 @@ move points or change their size. Marker diameter is cached from the layout's
 
 The color scale runs from white (low) to red (high). Defaults are **display
 parameters, not sensor calibration or physical full scales**:
-UINT8 uses 0..80 (legacy fabric-glove appearance), INT16 uses 0..32767, other
+UINT8 uses 0..80 (legacy fabric-glove range), INT16 uses 0..32767, other
 integers use 0..their positive type maximum, and floats use 0..1. Raw INT16 counts
 can be much smaller than 32767; use `--tactile-range MIN MAX` to set a useful fixed
 range, e.g. 0..2000 above. This override applies to all tactile scalar groups/topics,
@@ -83,7 +83,9 @@ Intensity is clipped to 0..1 (white to red); signed readings below MIN stay whit
 instead of producing invalid colors. There is no per-frame
 auto-ranging, conversion to newtons, zeroing, or mutation of the raw stream.
 Layouts/decoders are cached until the layout bytes change; scenes stay throttled
-to about 30 fps. Invalid layouts invalidate the old decoder before reporting an
+to about 30 fps. Scalar validation still runs on every raw frame, so NaN/Inf or
+truncated data is diagnosed even between scene updates. Invalid layouts invalidate
+the old decoder before reporting an
 error; unsupported types, ambiguous fields and truncated payloads are errors,
 not zero-filled data. The bridge reports these tactile-input errors to stderr
 with the topic and skips only the derived tactile scene, not raw capture, camera
@@ -91,6 +93,18 @@ preview or other scene derivers. Identical consecutive errors are logged once
 until recovery. A bad layout leaves that topic's scene disabled until a valid
 layout arrives; a bad frame is skipped until a valid frame arrives. Unexpected
 rendering/programming errors still propagate instead of being silently swallowed.
+
+Live TCP sources (including the launcher) accept new stream IDs for an existing
+topic only when announced by the same device; another device claiming that topic
+is still reported as a collision. Foxglove channels are reused for unchanged
+topic/schema pairs across replugging, and a schema change replaces only that
+topic's channel rather than resetting other camera or tactile views. If browser
+video transcoding is enabled, rebinding retires only that topic's old worker and
+cancels its queued/in-flight output before starting the replacement. Other cameras
+keep running. Natural MCAP EOF drains the accepted video input queue before
+reporting completion; disconnecting cancels it instead. The video wrapper keeps
+its live-preview frame-dropping and codec-buffering behavior, not lossless video
+replay. Serial and MCAP replay keep their strict registry behavior.
 
 ### Recording while you watch
 

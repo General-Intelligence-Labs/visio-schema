@@ -118,11 +118,10 @@ class TactileSceneDeriver:
             try:
                 tr.ParseFromString(msg.payload)
                 decoder = self._decoders[topic]
-                decoder.validate_size(tr.data)
+                intensities = decoder.intensities(tr.data)
                 ns = _ns(msg.timestamp)
                 if ns - self._last_ns.get(topic, 0) < _SCENE_MIN_PERIOD_NS:
                     return None                    # throttle scene to ~30 fps
-                intensities = decoder.intensities(tr.data)
             except (DecodeError, TactileSceneError) as exc:
                 raise TactileSceneError(f"{topic}: {exc}") from exc
             out_ch = self._scene_ch.get(topic)

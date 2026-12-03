@@ -27,9 +27,11 @@ def _layout(kind=Field.UINT8, *, count=1):
     return lay
 
 
-def _pair(proto, *, layout=False, ns=1_000_000_000):
-    channel = make_channel(TOPIC + ("/layout" if layout else ""),
-                           proto.DESCRIPTOR.full_name, stream_id=30 if layout else 31)
+def _pair(proto, *, layout=False, ns=1_000_000_000, topic=TOPIC, stream_id=None):
+    if stream_id is None:
+        stream_id = 30 if layout else 31
+    channel = make_channel(topic + ("/layout" if layout else ""),
+                           proto.DESCRIPTOR.full_name, stream_id=stream_id)
     msg = Message(stream_id=channel.id, payload=proto.SerializeToString())
     msg.timestamp.FromNanoseconds(ns)
     return msg, channel
@@ -195,6 +197,19 @@ def test_nonfinite_readings_are_diagnostic(value):
         _scene(deriver, struct.pack("<f", value))
 
 
+@pytest.mark.parametrize(("kind", "fmt"), [(Field.FLOAT32, "f"), (Field.FLOAT64, "d")])
+@pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf])
+def test_nonfinite_readings_are_diagnostic_inside_throttle(kind, fmt, value):
+    deriver = sd.TactileSceneDeriver()
+    _install(deriver, _layout(kind))
+    good_data = struct.pack("<" + fmt, 0.5)
+    _assert_intensities(_scene(deriver, good_data), [0.5])
+    with pytest.raises(sd.TactileSceneError, match=r"tactile/0.*(finite|NaN)"):
+        _scene(deriver, struct.pack("<" + fmt, value), ns=1_000_000_001)
+    assert _scene(deriver, good_data, ns=1_032_999_999) is None
+    _assert_intensities(_scene(deriver, good_data, ns=1_033_000_000), [0.5])
+
+
 def test_layout_switch_rebuilds_decoder_and_default_range():
     deriver = sd.TactileSceneDeriver()
     _install(deriver, _layout())
@@ -239,20 +254,9 @@ def test_invalid_display_range_is_rejected(value_range):
 def test_bridge_forwards_raw_unchanged_and_uses_range():
     from visio_schema.display import run_bridge
 
-    class Sink:
-        def __init__(self):
-            self.rows = []
-            self.closed = False
-
-        def write(self, msg, ch):
-            self.rows.append((msg, ch))
-
-        def close(self):
-            self.closed = True
-
     layout = _pair(_layout(Field.INT16), layout=True)
     raw = _pair(TactileRaw(data=b"\xe8\x03"))
-    sink = Sink()
+    sink = _CollectSink()
     assert run_bridge(iter([layout, raw]), [sink], derive_scene=True,
                       tactile_range=(0, 2000)) == 2
     assert sink.rows[:2] == [layout, raw]
@@ -378,6 +382,133 @@ class _CollectSink:
 
     def close(self):
         self.closed = True
+
+
+@pytest.mark.parametrize(("kind", "fmt"), [(Field.FLOAT32, "f"), (Field.FLOAT64, "d")])
+@pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf])
+def test_bridge_diagnoses_nonfinite_inside_throttle_and_keeps_raw(kind, fmt, value, capsys):
+    from visio_schema.display import run_bridge
+
+    good_data = struct.pack("<" + fmt, 0.5)
+    rows = [
+        _pair(_layout(kind), layout=True),
+        _pair(TactileRaw(data=good_data)),
+        _pair(TactileRaw(data=struct.pack("<" + fmt, value)), ns=1_000_000_001),
+        _pair(TactileRaw(data=good_data), ns=1_032_999_999),
+        _pair(TactileRaw(data=good_data), ns=1_033_000_000),
+    ]
+    original_payloads = [msg.payload for msg, _ in rows]
+    sink = _CollectSink()
+    assert run_bridge(iter(rows), [sink], derive_scene=True) == len(rows)
+    assert sink.closed
+    forwarded = [(msg, ch) for msg, ch in sink.rows if not ch.topic.endswith("/scene")]
+    assert forwarded == rows
+    assert [msg.payload for msg, _ in forwarded] == original_payloads
+    scenes = [msg for msg, ch in sink.rows if ch.topic.endswith("/scene")]
+    assert [msg.timestamp.ToNanoseconds() for msg in scenes] == [1_000_000_000, 1_033_000_000]
+    assert [msg.seq for msg in scenes] == [0, 1]
+    for msg in scenes:
+        _assert_intensities(SceneUpdate.FromString(msg.payload).entities[0], [0.5])
+    warning = capsys.readouterr().err
+    assert warning.count("warning:") == 1
+    assert TOPIC in warning and "raw stream continues" in warning
+
+
+@pytest.mark.parametrize("change", ["replace_layout", "invalid_layout", "bad_frame"])
+@pytest.mark.parametrize("value_range", [None, (0, 2)])
+def test_bridge_keeps_left_and_right_tactile_caches_isolated(change, value_range, capsys):
+    from visio_schema.display import run_bridge
+
+    right_topic = "/glove_right/tactile/0"
+    left_layout = _layout(Field.INT16, count=2)
+    right_layout = _layout(Field.FLOAT32, count=2)
+    for lay, kind in ((left_layout, Field.INT16), (right_layout, Field.FLOAT32)):
+        lay.groups.add().fields.add(name="second", type=kind)
+        lay.points[1].group = 1
+    right_layout.points[0].z, right_layout.points[1].z = 0.005, 0.015
+    left_data = struct.pack("<2h", 0, 1)
+    rows = [
+        _pair(left_layout, layout=True),
+        _pair(right_layout, layout=True, topic=right_topic, stream_id=40),
+        _pair(TactileRaw(data=left_data)),
+        _pair(TactileRaw(data=struct.pack("<2f", 0.25, 0.75)),
+              topic=right_topic, stream_id=41),
+    ]
+    changed_layout = TactileLayout()
+    changed_layout.CopyFrom(left_layout)
+    if change == "replace_layout":
+        for group in changed_layout.groups:
+            group.fields[0].type = Field.UINT8
+        changed_layout.points[1].index = 1
+        changed_layout.points[1].x = 0.04
+        changed_layout.points[1].z = 0.02
+        left_data = bytes([1, 2])
+    elif change == "invalid_layout":
+        changed_layout.points[0].group = 99
+    if change != "bad_frame":
+        rows.append(_pair(changed_layout, layout=True, ns=1_000_000_001))
+    rows.extend([
+        _pair(TactileRaw(data=left_data[:-1] if change == "bad_frame" else left_data),
+              ns=1_000_000_001),
+        _pair(TactileRaw(data=struct.pack("<2f", 0, 0)), ns=1_000_000_001,
+              topic=right_topic, stream_id=41),
+        _pair(TactileRaw(data=struct.pack("<2f", 0, 0)), ns=1_032_999_999,
+              topic=right_topic, stream_id=41),
+    ])
+    if change == "invalid_layout":
+        rows.append(_pair(left_layout, layout=True, ns=1_033_000_000))
+    for ns, right_values in [(1_033_000_000, (0.75, 0.25)), (1_066_000_000, (0.5, 1))]:
+        rows.extend([
+            _pair(TactileRaw(data=left_data), ns=ns),
+            _pair(TactileRaw(data=struct.pack("<2f", *right_values)), ns=ns,
+                  topic=right_topic, stream_id=41),
+        ])
+    original_payloads = [msg.payload for msg, _ in rows]
+    sink = _CollectSink()
+    assert run_bridge(iter(rows), [sink], derive_scene=True,
+                      tactile_range=value_range) == len(rows)
+    assert sink.closed
+    forwarded = [(msg, ch) for msg, ch in sink.rows if not ch.topic.endswith("/scene")]
+    assert forwarded == rows
+    assert [msg.payload for msg, _ in forwarded] == original_payloads
+    right_scenes = [(msg, ch) for msg, ch in sink.rows if ch.topic == right_topic + "/scene"]
+    assert [msg.timestamp.ToNanoseconds() for msg, _ in right_scenes] == [
+        1_000_000_000, 1_033_000_000, 1_066_000_000,
+    ]
+    assert [msg.seq for msg, _ in right_scenes] == [0, 1, 2]
+    right_channel = right_scenes[0][1]
+    assert all(ch is right_channel and msg.stream_id == ch.id for msg, ch in right_scenes)
+    first = SceneUpdate.FromString(right_scenes[0][0].payload).entities[0]
+    for (msg, _), values in zip(right_scenes, [(0.25, 0.75), (0.75, 0.25), (0.5, 1)],
+                                strict=True):
+        scene = SceneUpdate.FromString(msg.payload).entities[0]
+        _assert_intensities(scene, [v / 2 if value_range else v for v in values])
+        assert scene.frame_id == "glove_right"
+        assert [p.pose for p in scene.spheres] == [p.pose for p in first.spheres]
+        assert [p.size for p in scene.spheres] == [p.size for p in first.spheres]
+        for marker, point in zip(scene.spheres, right_layout.points, strict=True):
+            xyz = marker.pose.position
+            assert (xyz.x, xyz.y, xyz.z) == (point.x, point.y, point.z)
+    left_scenes = [(msg, ch) for msg, ch in sink.rows if ch.topic == TOPIC + "/scene"]
+    expected_times = ([1_000_000_000, 1_000_000_001, 1_066_000_000]
+                      if change == "replace_layout"
+                      else [1_000_000_000, 1_033_000_000, 1_066_000_000])
+    assert [msg.timestamp.ToNanoseconds() for msg, _ in left_scenes] == expected_times
+    assert [msg.seq for msg, _ in left_scenes] == [0, 1, 2]
+    left_channel = left_scenes[0][1]
+    assert left_channel.id != right_channel.id
+    assert all(ch is left_channel and msg.stream_id == ch.id for msg, ch in left_scenes)
+    first_left = SceneUpdate.FromString(left_scenes[0][0].payload).entities[0]
+    _assert_intensities(first_left, [0, 0.5 if value_range else 1 / 32767])
+    last_left = SceneUpdate.FromString(left_scenes[-1][0].payload).entities[0]
+    if change == "replace_layout":
+        _assert_intensities(last_left, [0.5, 1] if value_range else [1 / 80, 2 / 80])
+        assert last_left.spheres[1].pose.position.x == changed_layout.points[1].x
+    else:
+        _assert_intensities(last_left, [0, 0.5 if value_range else 1 / 32767])
+    warnings = capsys.readouterr().err
+    assert warnings.count("warning:") == (0 if change == "replace_layout" else 1)
+    assert right_topic not in warnings
 
 
 @pytest.mark.parametrize("failure", ["layout", "truncated", "nonfinite"])
