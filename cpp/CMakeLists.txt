@@ -156,6 +156,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT CMAKE_CROSSCOMPILI
     tests/test_reliable_generation.cc
     tests/test_drop_evidence.cc
     tests/test_frame_once.cc
+    tests/test_framed_fast_path.cc
     tests/test_topic_match.cc
     tests/test_log.cc
     tests/test_golden_vectors.cc
