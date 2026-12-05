@@ -26,6 +26,7 @@ using visio_schema::transport::CloseFd;
 using visio_schema::transport::MakeFdPair;
 using visio_schema::transport::SerialEndpoint;
 using visio_schema::transport::test::InboundCollector;
+using visio_schema::transport::test::TickBypassSerial;
 using visio_schema::wire::Message;
 
 TEST(Io, SerialRoundTripsAFrame) {
@@ -98,27 +99,60 @@ TEST(Io, TimedSendStampsAtIoAndReceiveBeforeDispatch) {
   tx.Stop();rx.Stop();
 }
 
-TEST(Io, TimedZeroByteRetriesRefreshTheStampAfterBackpressure) {
-  auto [a,b]=MakeFdPair();
-  int size=4096;ASSERT_EQ(setsockopt(a,SOL_SOCKET,SO_SNDBUF,&size,sizeof(size)),0);
-  std::string filler(4096,'x');std::size_t filled=0;
-  for(;;){const auto n=send(a,filler.data(),filler.size(),MSG_DONTWAIT);
-    if(n<0){ASSERT_TRUE(errno==EAGAIN||errno==EWOULDBLOCK);break;}filled+=n;}
-  std::atomic<unsigned> finalized{0};std::atomic<std::int64_t> sent{0};
-  SerialEndpoint tx(a);Message m;m.stream_id=16;m.payload="timed";
-  tx.SendTimed(m,[&](Message& frame,std::int64_t stamp){++finalized;visio_schema::SetTimestampNs(&frame.timestamp,stamp);},
-      [&](std::int64_t stamp){sent.store(stamp);});tx.Start(nullptr,nullptr);
-  for(int i=0;i<1000&&!finalized.load();++i)std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  ASSERT_GT(finalized.load(),0u);EXPECT_EQ(sent.load(),0);
-  const auto release=visio_schema::MonotonicNs();
-  while(filled){char bytes[4096];const auto n=read(b,bytes,std::min(filled,sizeof(bytes)));
-    if(n<0&&(errno==EAGAIN||errno==EWOULDBLOCK)){std::this_thread::sleep_for(std::chrono::milliseconds(1));continue;}
-    ASSERT_GT(n,0);filled-=n;}
-  SerialEndpoint rx(b);InboundCollector collector;rx.Start(collector.fn(),collector.on_closed());
-  ASSERT_GE(collector.wait_for(1),1u);const auto got=collector.messages()[0];
-  EXPECT_GE(visio_schema::TimestampNs(got.timestamp),release);
-  EXPECT_EQ(visio_schema::TimestampNs(got.timestamp),sent.load());EXPECT_GE(finalized.load(),2u);
-  tx.Stop();rx.Stop();
+TEST(Io, TimedZeroByteRetriesRefreshStamp) {
+  auto [a, b] = MakeFdPair();
+  std::atomic<unsigned> finalized{0};
+  std::atomic<std::int64_t> sent{0};
+  InboundCollector collector;
+  SerialEndpoint rx(b);
+  TickBypassSerial tx(a);
+  ASSERT_GE(a, 0);
+  ASSERT_GE(b, 0);
+  int size = 4096;
+  ASSERT_EQ(setsockopt(a, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)), 0);
+  std::string filler(4096, 'x');
+  std::size_t filled = 0;
+  for (;;) {
+    const auto n = send(a, filler.data(), filler.size(), MSG_DONTWAIT);
+    if (n < 0) {
+      ASSERT_TRUE(errno == EAGAIN || errno == EWOULDBLOCK);
+      break;
+    }
+    filled += n;
+  }
+  Message m;
+  m.stream_id = 16;
+  m.payload = "timed";
+  tx.SendTimed(m, [&](Message& frame, std::int64_t stamp) {
+    ++finalized;
+    visio_schema::SetTimestampNs(&frame.timestamp, stamp);
+  }, [&](std::int64_t stamp) { sent.store(stamp); });
+  auto paused = tx.entered.get_future();
+  tx.Start(nullptr, nullptr);
+  ASSERT_EQ(paused.wait_for(std::chrono::seconds(1)),
+            std::future_status::ready);
+  ASSERT_GT(finalized.load(), 0u);
+  ASSERT_EQ(sent.load(), 0);
+  const auto release = visio_schema::MonotonicNs();
+  while (filled) {
+    char bytes[4096];
+    const auto n = read(b, bytes, std::min(filled, sizeof(bytes)));
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      continue;
+    }
+    ASSERT_GT(n, 0);
+    filled -= n;
+  }
+  rx.Start(collector.fn(), collector.on_closed());
+  tx.Resume();
+  ASSERT_GE(collector.wait_for(1), 1u);
+  const auto got = collector.messages()[0];
+  EXPECT_GE(visio_schema::TimestampNs(got.timestamp), release);
+  EXPECT_EQ(visio_schema::TimestampNs(got.timestamp), sent.load());
+  EXPECT_GE(finalized.load(), 2u);
+  tx.Stop();
+  rx.Stop();
 }
 
 TEST(Io, TimedPartialFrameKeepsItsFirstStampAndCannotInterleave) {

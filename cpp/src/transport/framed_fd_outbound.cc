@@ -20,7 +20,7 @@ void FramedFdEndpoint::ReportDrop(std::optional<OutboxDrop> event,
                                   bool cleanup) {
   using ull = unsigned long long;
   const DropNotice notice{diagnostic_link_id_, open_generation_, cleanup,
-                          std::move(event)};
+                          std::move(event), cleanup ? -1 : fd_};
   log::WriteSampled(
       log::Severity::kWarning,
       "visio-schema: outbox_drop link=%llu open_at_read=%llu cleanup=%d "
@@ -139,9 +139,12 @@ Endpoint::SendResult FramedFdEndpoint::EnqueueReliable(const Message& msg) {
 }
 
 void FramedFdEndpoint::Pump() {
-  // Release stale bulk even while another lane owns the wire. Explicit
-  // video flushing retains precedence over policy expiry/drop accounting.
-  if (!bulk_flush_.load(std::memory_order_relaxed)) outbox_.ExpireQueued();
+  // Release queued bulk while a flush waits for the committed frame. Keep
+  // the latch until its boundary; DiscardQueued never touches that frame.
+  if (bulk_flush_.load(std::memory_order_relaxed))
+    outbox_.DiscardQueued();
+  else
+    outbox_.ExpireQueued();
   if (fd_ < 0) return;
   const int fd = fd_;
   long accepted = 0; // bytes the fd took this pass — feeds stall detection
