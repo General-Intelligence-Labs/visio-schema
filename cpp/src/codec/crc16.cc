@@ -8,32 +8,30 @@ namespace visio_schema::wire {
 
 namespace {
 
-// Slice-by-4 tables for the MSB-first CRC16-CCITT. kT[0] is the classic
-// one-byte table; kT[k][i] is kT[k-1][i] advanced through one more zero byte,
-// so four input bytes fold in with four independent lookups instead of four
-// dependent table steps. Every framed byte pays this.
-using Table = std::array<std::array<std::uint16_t, 256>, 4>;
+using Table = std::array<std::uint16_t, 256>;
 
-constexpr Table MakeTables() {
-  Table t{};
+constexpr std::array<Table, 8> MakeTables() {
+  std::array<Table, 8> tables{};
   for (int i = 0; i < 256; ++i) {
     std::uint16_t crc = static_cast<std::uint16_t>(i) << 8;
     for (int j = 0; j < 8; ++j) {
       crc = (crc & 0x8000) ? static_cast<std::uint16_t>((crc << 1) ^ 0x1021)
                            : static_cast<std::uint16_t>(crc << 1);
     }
-    t[0][i] = crc;
+    tables[0][i] = crc;
   }
-  for (int k = 1; k < 4; ++k) {
-    for (int i = 0; i < 256; ++i) {
-      const std::uint16_t prev = t[k - 1][i];
-      t[k][i] = static_cast<std::uint16_t>((prev << 8) ^ t[0][prev >> 8]);
+  // Each additional table advances the byte's contribution by one zero byte.
+  for (std::size_t slice = 1; slice < tables.size(); ++slice) {
+    for (std::size_t i = 0; i < tables[slice].size(); ++i) {
+      const auto previous = tables[slice - 1][i];
+      tables[slice][i] = static_cast<std::uint16_t>((previous << 8) ^
+                                                    tables[0][previous >> 8]);
     }
   }
-  return t;
+  return tables;
 }
 
-constexpr Table kT = MakeTables();
+constexpr auto kTables = MakeTables();
 
 }  // namespace
 
@@ -41,14 +39,21 @@ namespace detail {
 
 std::uint16_t Crc16Update(std::uint16_t crc, const void* data,
                           std::size_t n) noexcept {
-  const auto* p = static_cast<const std::uint8_t*>(data);
-  for (; n >= 4; n -= 4, p += 4) {
+  const auto *bytes = static_cast<const std::uint8_t *>(data);
+  // Fold eight bytes without the per-byte dependency chain. Separate byte
+  // loads preserve unaligned input support and work on either byte order.
+  while (n >= 8) {
     crc = static_cast<std::uint16_t>(
-        kT[3][((crc >> 8) ^ p[0]) & 0xFF] ^ kT[2][(crc ^ p[1]) & 0xFF] ^
-        kT[1][p[2]] ^ kT[0][p[3]]);
+        kTables[7][(crc >> 8) ^ bytes[0]] ^
+        kTables[6][(crc & 0xFF) ^ bytes[1]] ^ kTables[5][bytes[2]] ^
+        kTables[4][bytes[3]] ^ kTables[3][bytes[4]] ^ kTables[2][bytes[5]] ^
+        kTables[1][bytes[6]] ^ kTables[0][bytes[7]]);
+    bytes += 8;
+    n -= 8;
   }
-  for (; n > 0; --n, ++p) {
-    crc = static_cast<std::uint16_t>((crc << 8) ^ kT[0][((crc >> 8) ^ *p) & 0xFF]);
+  for (std::size_t i = 0; i < n; ++i) {
+    crc = static_cast<std::uint16_t>((crc << 8) ^
+                                     kTables[0][(crc >> 8) ^ bytes[i]]);
   }
   return crc;
 }
