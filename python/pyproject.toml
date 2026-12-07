@@ -43,7 +43,8 @@ dependencies = [
     # so a lower floor advertises a wheel that cannot actually load.
     "protobuf>=7.36",
     "cobs>=1.2",
-    "mcap>=1.1",
+    # The bounded reader adapter uses this version's queue and summary helpers.
+    "mcap==1.4.0",
     # `visio_schema.reader`'s element types are numpy-shaped (decoded frames, IMU
     # vectors, calibration matrices) and `display` already assumes it. Base rather
     # than an extra: it is small, universal, and half the package would need a
@@ -252,7 +253,7 @@ skip = "*-musllinux*"
 # half is still tested natively; both halves are still built.
 test-skip = "*_universal2:x86_64"
 build-frontend = "build"
-test-requires = ["pytest>=8", "pytest-timeout>=2.3", "protobuf>=7.36", "cobs>=1.2", "mcap>=1.1", "pyarrow>=14"]
+test-requires = ["pytest>=8", "pytest-timeout>=2.3", "protobuf>=7.36", "cobs>=1.2", "mcap==1.4.0", "pyarrow>=14"]
 # Run the in-wheel suite native-on, then forced onto the pure-Python fallback, so
 # both readers are exercised against the installed wheel.
 # --timeout is a hard guard well above any real test time: it turns a platform-specific

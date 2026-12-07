@@ -13,8 +13,8 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from mcap.exceptions import McapError
-from mcap.reader import make_reader
 
+from ._mcap import make_reader
 from .domain import (
     VIDEO_SCHEMA,
     Calibration,
@@ -26,6 +26,7 @@ from .domain import (
     StreamSummary,
     TopicInfo,
 )
+from .errors import recording_parse_errors
 from .session import (
     ROTATION_METADATA,
     Session,
@@ -380,7 +381,10 @@ class ShardCatalogBuilder:
 
     @staticmethod
     def _entry_from_provider(shard: ShardRef, provider: ShardProvider) -> ShardEntry:
-        with io.BufferedReader(_ShardReaderIO(provider, shard)) as file:
+        with (
+            recording_parse_errors(shard.key),
+            io.BufferedReader(_ShardReaderIO(provider, shard)) as file,
+        ):
             idx = _FileIndex(file, label=shard.key, require_index=True)
             rows = []
             if ROTATION_METADATA in (idx.metadata_names or ()):
@@ -412,7 +416,7 @@ class ShardCatalogBuilder:
             if idx.truncated:
                 rows = [m.metadata for m in _linear_metadata(path) if m.name == ROTATION_METADATA]
             else:
-                with path.open('rb') as file:
+                with recording_parse_errors(str(path)), path.open('rb') as file:
                     rows = [
                         m.metadata
                         for m in make_reader(file).iter_metadata()
