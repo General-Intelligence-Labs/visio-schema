@@ -24,6 +24,7 @@
 #include <optional>
 #include <vector>
 
+#include "visio_schema/transport/drop_evidence.hpp"
 #include "visio_schema/transport/write_policy.hpp"
 
 namespace visio_schema::transport {
@@ -54,6 +55,9 @@ class FramedOutbox {
   // in-flight frame is owned by the drainer and is never read by the producer.
   bool TryEnqueue(SharedFrame frame, std::size_t queued_byte_limit);
   void DiscardQueued();  // thread-safe; leaves committed bytes intact
+  // Release expired queued data even when a committed write is blocked.
+  // Uses the same age/keyframe/control rules as Drain; never touches commits.
+  void ExpireQueued();
 
   // True iff a frame is committed to the wire but not yet fully written (a
   // partial in_flight_). The owning endpoint uses this to multiplex two outboxes
@@ -79,9 +83,8 @@ class FramedOutbox {
   }
   // Total bytes the outbox is holding (in-flight remainder + queued).
   std::size_t PendingBytes() const {
-    const std::size_t inflight = in_flight_size() - in_flight_off_;
     std::lock_guard<std::mutex> lk(mu_);
-    return inflight + batch_bytes_ + queue_bytes_;
+    return committed_pending_.load(std::memory_order_relaxed) + queue_bytes_;
   }
   std::size_t QueuedFrames() const {
     std::lock_guard<std::mutex> lk(mu_);
@@ -90,6 +93,10 @@ class FramedOutbox {
   // Cumulative frames shed by the WritePolicy (evicted-oldest or rejected).
   std::uint64_t Dropped() const { return dropped_.load(std::memory_order_relaxed); }
 
+  // Scalar copy under the queue lock. Consuming evidence does not change
+  // queue policy, contents, or cumulative Dropped(). Single I/O consumer.
+  std::optional<OutboxDrop> TakeDrop();
+
   // Drop everything (e.g. on link reopen — a fresh reader would desync on stale
   // committed bytes). Call from the leg thread.
   void Clear();
@@ -97,12 +104,20 @@ class FramedOutbox {
   static std::int64_t SteadyNowUs();
 
  private:
+  bool HasExpiry() const {
+    return policy_.drop == WritePolicy::DropMode::StaleEviction &&
+           policy_.max_age.count() > 0;
+  }
+  void EvictExpiredLocked(std::int64_t now_us);
   struct Entry {
     SharedFrame data;  // shared with sibling sinks; eviction drops a refcount
     std::int64_t enqueue_us;
     bool keyframe = false;  // never age-evicted: it is the decoder's sync point
   };
   void CoalesceBatch();  // drainer only, outside mu_
+  void RecordDrop(OutboxDrop::Reason reason, std::size_t frames_before,
+                  std::size_t bytes_before, std::size_t count,
+                  std::optional<std::size_t> incoming);
   std::size_t in_flight_size() const {
     return in_flight_ ? in_flight_->size() : 0;
   }
@@ -112,12 +127,16 @@ class FramedOutbox {
   NowFn now_;
   std::deque<Entry> queue_;
   std::size_t queue_bytes_ = 0;
+  std::optional<OutboxDrop> first_drop_;  // guarded by mu_; survives Clear
   // Drainer-private. BatchAll swaps the committed entries out under mu_
   // and copies their bytes afterward. OneAtATime moves one shared frame.
   std::optional<std::deque<Entry>> batch_;
   std::size_t batch_bytes_ = 0;
   SharedFrame in_flight_;
   std::size_t in_flight_off_ = 0;
+  // Unsent committed bytes, including a batch while it is coalesced. Only
+  // the drainer writes; other threads never inspect its private buffers.
+  std::atomic<std::size_t> committed_pending_{0};
   std::atomic<std::uint64_t> dropped_{0};
 };
 

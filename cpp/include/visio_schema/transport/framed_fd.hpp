@@ -58,11 +58,15 @@ class FramedFdEndpoint : public Endpoint {
   ~FramedFdEndpoint() override;
 
   void Start(InboundFn on_inbound, ClosedFn on_closed) override;
+  void SetDropObserver(std::uint64_t link_id, DropObserver observer) override;
   void Send(const Message& msg) override;
   void SendTimed(Message msg, TimedFinalize finalize, TimedSent sent) override;
   void SendBatch(const Message* msgs, std::size_t n) override;
   bool SupportsReliable() const override { return true; }
   SendResult TrySendReliable(const Message& msg) override;
+  std::uint64_t ReliableGeneration() const override;
+  SendResult TrySendReliableAt(std::uint64_t expected,
+                               const Message& msg) override;
   void DiscardReliable() override;
   void Stop() override;
 
@@ -167,18 +171,24 @@ class FramedFdEndpoint : public Endpoint {
   // be delivered on recovery. When the gate lifts, the bulk backlog is
   // flushed for a clean keyframe re-sync.
   void UpdateStallState(long accepted);
+  void ReportDrop(std::optional<OutboxDrop> event, bool cleanup);
+  void ReportPendingDrop();
   bool ReadInbound(int fd);  // read+decode; returns true if the thread should exit
   void Wake();           // poke the I/O thread (from Send/Stop)
+  SendResult EnqueueReliable(const Message& msg);  // reliable_send_mu_ held
   void AdoptFd(int fd);  // O_NONBLOCK-or-close a freshly opened fd into fd_
 
   int fd_ = -1;                    // I/O-thread-owned after Start
+  std::uint64_t diagnostic_link_id_ = 0;  // assigned before Start
+  std::uint64_t open_generation_ = 0;     // I/O writes under reliable mutex
+  DropObserver drop_observer_;           // assigned before Start
   // Control, finite responses, then video; switch only at COBS-frame boundaries.
   FramedOutbox ctrl_outbox_;       // non-bulk: control/sensor; near-lossless
   FramedOutbox reliable_outbox_{WritePolicy::lossless()};
   FramedOutbox outbox_;            // bulk: camera video; lossy backpressure
   // Serializes reliable admission with link death/reopen; fd_ itself stays
   // I/O-thread-owned and is never inspected by a producer.
-  std::mutex reliable_send_mu_;
+  mutable std::mutex reliable_send_mu_;
   bool reliable_link_up_ = false;
   std::atomic<bool> bulk_flush_{false};     // shed queued video at a frame boundary
   std::atomic<bool> link_stalled_{false};   // set by I/O thread, read in Send

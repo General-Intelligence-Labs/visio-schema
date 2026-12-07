@@ -209,3 +209,63 @@ def test_raw_luma16_does_not_alias_the_decoder_scratch_buffer():
     assert len(frames) == 2
     assert int(np.median(frames[0])) == 100, "frame 0 was overwritten by frame 1"
     assert int(np.median(frames[1])) == 900
+
+
+def _signature(elements):
+    out = []
+    for el in elements:
+        image = getattr(el, "image", None)
+        out.append((type(el).__name__, el.topic, el.t_ns,
+                    None if image is None else image.tobytes()))
+    return out
+
+
+@pytest.mark.parametrize("gray", [False, True])
+def test_parallel_decode_yields_the_serial_stream(rec, gray):
+    b = rec()
+    b.add_camera("/ego/camera/0", indexed_frames(8))
+    b.add_camera("/ego/camera/1", indexed_frames(8), drop={2})
+    b.add_camera("/left/camera/0", indexed_frames(8))
+    b.write()
+    serial = _signature(Session([b.path]).stream(gray=gray))
+    parallel = _signature(Session([b.path]).stream(gray=gray, parallel_decode=True))
+    assert serial and parallel == serial
+
+
+def test_parallel_decode_refuses_modes_it_cannot_serve(rec):
+    b = rec()
+    b.add_camera("/ego/camera/0", indexed_frames(2))
+    b.write()
+    with pytest.raises(ValueError, match="parallel_decode"):
+        Session([b.path]).stream(raw=True, parallel_decode=True)
+
+
+def test_parallel_decode_releases_workers_on_early_close(rec):
+    import threading
+
+    b = rec()
+    b.add_camera("/ego/camera/0", indexed_frames(8))
+    b.write()
+    stream = Session([b.path]).stream(parallel_decode=True)
+    next(stream)
+    stream.close()
+    alive = [t for t in threading.enumerate() if t.name.startswith("decode")]
+    for t in alive:
+        t.join(timeout=5)
+    assert not any(t.is_alive() for t in alive)
+
+
+@pytest.mark.parametrize("gray", [False, True])
+def test_row_elements_parallel_decode_matches_serial(rec, gray):
+    from visio_schema import read_mcap
+    from visio_schema.reader import elements
+
+    b = rec()
+    b.add_camera("/ego/camera/0", indexed_frames(8))
+    b.add_camera("/ego/camera/1", indexed_frames(8), drop={3})
+    b.write()
+    serial = _signature(elements(read_mcap(b.path), reorder_ns=50_000_000, gray=gray))
+    parallel = _signature(
+        elements(read_mcap(b.path), reorder_ns=50_000_000, gray=gray, parallel_decode=True)
+    )
+    assert serial and parallel == serial

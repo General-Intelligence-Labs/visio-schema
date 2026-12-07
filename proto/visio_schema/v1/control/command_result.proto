@@ -15,7 +15,9 @@ syntax = "proto3";
 
 package visio_schema.v1.control;
 
+import "visio_schema/v1/control/camera_sensor.proto";
 import "visio_schema/v1/control/required_devices.proto";
+import "visio_schema/v1/control/notice_pack.proto";
 import "visio_schema/v1/sensor/capture_state.proto";
 
 // One Wi-Fi access point seen in a scan.
@@ -251,6 +253,8 @@ message SdCardStatus {
 }
 
 message DeviceState {
+  // Actual probed sensors, keyed by camera index. Empty on older firmware.
+  repeated CameraSensor camera_sensors = 59;
   // Absent on older firmware and devices without local recording storage.
   SdCardStatus sd_card_status = 56;
   // The SetRequiredDevices list in force. Absent when the firmware predates the
@@ -505,6 +509,8 @@ message DeviceState {
   // than render one it cannot actually move. A plain uint32 could not say
   // that, because 0 is a legal value (mute) as well as the proto3 default.
   optional uint32 notice_volume = 34;
+  // Cached voice language and installed versions; travels with GetState.
+  NoticeState notices = 58;
 
   // ── recording encryption ──
   // Fingerprint of the key this unit encrypts recordings under: 16 lowercase

@@ -74,6 +74,7 @@ def _ext_modules():
         v("src", "transport", "link.cc"),
         v("src", "transport", "framed_outbox.cc"),
         v("src", "transport", "framed_fd.cc"),
+        v("src", "transport", "framed_fd_outbound.cc"),
         v("src", "transport", "serial.cc"),
         # nanopb runtime + the wire Header (+ its embedded Timestamp)
         v("nanopb", "pb_decode.c"),

@@ -4,8 +4,10 @@
 
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "active_object_test_util.hpp"
 #include "visio_schema/transport/framed_fd.hpp"
@@ -106,13 +108,23 @@ void CheckPartialFlush(std::chrono::milliseconds max_age, bool queue_video) {
   ASSERT_GT(endpoint.accepted(), 0u);
   ASSERT_LT(endpoint.accepted(), first.framed->size());
 
+  std::weak_ptr<const std::vector<std::uint8_t>> queued_owner;
   if (queue_video) {
     Message queued = Sample(101, 4096, true);
     queued.keyframe = false;
     endpoint.Send(queued);
+    queued_owner = queued.framed;
   }
   endpoint.RequestBulkFlush();
   if (max_age > 0ms) std::this_thread::sleep_for(max_age + 1ms);
+  if (queue_video) {
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (!queued_owner.expired() &&
+           std::chrono::steady_clock::now() < deadline)
+      std::this_thread::sleep_for(1ms);
+    EXPECT_TRUE(queued_owner.expired());
+    EXPECT_LT(endpoint.accepted(), first.framed->size());
+  }
 
   peer.Start(inbox.fn(), {});
   ASSERT_GE(inbox.wait_for(1), 1u);
