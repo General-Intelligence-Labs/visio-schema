@@ -27,6 +27,7 @@ from visio_schema.reader import (
     TopicInfo,
     UnsupportedOperationError,
 )
+from visio_schema.reader.errors import RecordingReadError
 from visio_schema.reader.session import _FileIndex
 from visio_schema.reader.sharding import _ShardReaderIO
 
@@ -296,11 +297,12 @@ def test_fallback_parse_failure_releases_handle(builder, tmp_path):
     data = path.read_bytes()
     path.write_bytes(b'x' * len(data))
     provider = LocalProvider([path], remote={path.name: data})
-    with pytest.raises(InvalidMagic):
+    with pytest.raises(RecordingReadError) as error:
         builder.index_remote_shard(
             ShardRef(path.name, len(data)),
             provider=provider,
         )
+    assert isinstance(error.value.__cause__, InvalidMagic)
     assert not provider.pinned
     assert provider.events == [('acquire', path.name), ('release', path.name)]
     assert builder.build().shards == ()
@@ -422,8 +424,9 @@ def test_unreadable_summary_and_truncated_prefix(builder, rec):
 
 def test_invalid_magic_and_network_error_do_not_trigger_fallback(builder):
     provider = LocalProvider(remote={'not.mcap': b'not mcap' * 10})
-    with pytest.raises(InvalidMagic):
+    with pytest.raises(RecordingReadError) as error:
         builder.index_remote_shard(ShardRef('not.mcap', 80), provider=provider)
+    assert isinstance(error.value.__cause__, InvalidMagic)
     assert provider.events == []
 
     class FailingProvider(LocalProvider):

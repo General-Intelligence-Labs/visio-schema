@@ -37,8 +37,10 @@ format, not correcting it, so that stays.
 from __future__ import annotations
 
 import bisect
+import errno
 import heapq
 import logging
+import os
 import struct
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
@@ -54,13 +56,14 @@ from mcap.exceptions import (
     McapError,
     UnsupportedCompressionError,
 )
-from mcap.reader import NonSeekingReader, make_reader
+from mcap.reader import FOOTER_SIZE
 from mcap.records import Metadata
-from mcap.stream_reader import StreamReader
+from mcap.stream_reader import MAGIC_SIZE
 
 from visio_schema import message_class
 
 from ._decode import KEYFRAME_FORMATS, is_keyframe
+from ._mcap import NonSeekingReader, StreamReader, make_reader
 from .adapters import AdapterContext, AdapterFactory, build_adapter
 from .domain import (
     CAM_CALIB_SCHEMA,
@@ -88,6 +91,7 @@ from .domain import (
     TopicInfo,
     make_T,
 )
+from .errors import RecordingReadError, parse_recording_message, recording_parse_errors
 from .rows import _reorder, cpu_video_decoders, resolve_message_class
 
 FRAME_INFO_SUFFIX = "/frame_info"
@@ -353,7 +357,7 @@ class _BorrowedFile:
         return getattr(self.file, name)
 
 
-class SummaryUnavailableError(ValueError):
+class SummaryUnavailableError(RecordingReadError):
     """The MCAP summary is absent or unreadable; a local scan may recover it."""
 
 
@@ -370,7 +374,7 @@ class _KeyframeProgress:
 
     def require_keyframes(self, topic: str) -> None:
         if self.aus and not self.seen:
-            raise ValueError(
+            raise RecordingReadError(
                 f"keyframe_stream: {self.aus} access unit(s) on {topic} and no keyframe "
                 f"among them — this stream cannot be sampled sparsely. Use "
                 f"Session.stream() to decode it in full."
@@ -438,6 +442,13 @@ class _FileIndex:
         self, path: Path | BinaryIO, *, require_index: bool = False,
         label: str | None = None,
     ) -> None:
+        with recording_parse_errors(str(label or path)):
+            self._load(path, require_index=require_index, label=label)
+
+    def _load(
+        self, path: Path | BinaryIO, *, require_index: bool,
+        label: str | None,
+    ) -> None:
         local = isinstance(path, Path)
         self.path = path if local else (label or "<MCAP stream>")
         self.chan: dict[int, tuple[str, str]] = {}  # id -> (topic, schema_name)
@@ -466,8 +477,11 @@ class _FileIndex:
             except _ENVIRONMENT_ERRORS:
                 raise
             except (*_TRUNCATION_ERRORS, OSError) as e:
-                if isinstance(e, OSError) and not local:
-                    raise  # Remote I/O failures are not damaged MCAP summaries.
+                if isinstance(e, OSError) and (
+                    not local or e.errno != errno.EINVAL
+                    or os.fstat(f.fileno()).st_size >= FOOTER_SIZE + MAGIC_SIZE
+                ):
+                    raise  # Only a short local footer seek is a truncation error.
                 # The footer lives at the END of the file, so a recording cut off
                 # mid-write (device died / upload aborted) fails exactly here —
                 # while everything before the cut is still readable. A summary-less
@@ -616,7 +630,7 @@ class Session:
         stream_origin = [i for i, g in enumerate(groups_raw) if g]
         groups = [g for g in groups_raw if g]
         if not groups:
-            raise ValueError("Session: no .mcap files found in sources")
+            raise RecordingReadError("Session: no .mcap files found in sources")
         flat: list[Path] = []
         owner: list[int] = []
         for sid, g in enumerate(groups):
@@ -843,21 +857,23 @@ class Session:
         opening a truncated file with `make_reader` — whose every entry point
         re-reads the absent footer.
         """
-        if path in self._truncated:
-            yield from _iter_messages_truncated(
-                path, topics=topics, start_ns=start_ns, end_ns=end_ns)
-            return
-        with open(path, "rb") as f:
-            yield from make_reader(f).iter_messages(
-                topics=topics, start_time=start_ns, end_time=end_ns)
+        with recording_parse_errors(str(path)):
+            if path in self._truncated:
+                yield from _iter_messages_truncated(
+                    path, topics=topics, start_ns=start_ns, end_ns=end_ns)
+                return
+            with open(path, "rb") as f:
+                yield from make_reader(f).iter_messages(
+                    topics=topics, start_time=start_ns, end_time=end_ns)
 
     def _iter_file_metadata(self, path: Path):
         """One file's MCAP metadata records, truncation-aware (as `_read_messages`)."""
-        if path in self._truncated:
-            yield from _linear_metadata(path)
-            return
-        with open(path, "rb") as f:
-            yield from make_reader(f).iter_metadata()
+        with recording_parse_errors(str(path)):
+            if path in self._truncated:
+                yield from _linear_metadata(path)
+                return
+            with open(path, "rb") as f:
+                yield from make_reader(f).iter_metadata()
 
     # --- cheap indexed metadata (summary read; NO decode pass) ----------- #
     # "Cheap" is the INTACT file's guarantee, and it comes from the summary. A
@@ -1046,10 +1062,12 @@ class Session:
                 if canon is None:
                     continue
                 cam = _strip_suffix(canon, FRAME_INFO_SUFFIX)
-                proto.ParseFromString(msg.data)
+                parse_recording_message(
+                    proto, msg.data,
+                    where=f"{path}: {ch.topic} at t_ns={msg.log_time}")
                 ts, exps = by_cam.setdefault(cam, ([], []))
                 ts.append(msg.log_time)
-                exps.append(_parse_frame_info(cam, msg.log_time, proto))
+                exps.append(_parse_frame_info(cam, msg.log_time, proto, source=path))
         out: dict[str, _ExposureTrack] = {}
         for cam, (ts, exps) in by_cam.items():
             # Chunks are read in first-message order and entries are monotonic
@@ -1171,7 +1189,9 @@ class Session:
                 if schema is None or channel.topic in seen:
                     continue
                 proto = message_class(schema.name)()
-                proto.ParseFromString(msg.data)
+                parse_recording_message(
+                    proto, msg.data,
+                    where=f"{path}: {channel.topic} at t_ns={msg.log_time}")
                 yield schema.name, channel.topic, proto
                 seen.add(channel.topic)
                 if here <= seen:
@@ -1611,7 +1631,8 @@ class Session:
                     decoder_state.get("decoders", {}).pop(canon, None)
                     decoder_state.get("formats", {}).pop(canon, None)
                 seqs[canon] = msg.sequence
-            yield from adapter.emit(msg.data, canon, msg.log_time)
+            with recording_parse_errors(f"{path}: {canon} at t_ns={msg.log_time}"):
+                yield from adapter.emit(msg.data, canon, msg.log_time)
         for name, adapter in adapters.items():
             if not carry_video or name != VIDEO_SCHEMA:
                 yield from adapter.flush()
@@ -1703,13 +1724,16 @@ class Session:
         messages = self._read_messages(
             path, topics=[prefixed], start_ns=start_ns, end_ns=end_ns)
         for _schema, _ch, msg in messages:
-            video.ParseFromString(msg.data)
+            parse_recording_message(
+                video, msg.data,
+                where=f"{path}: {canon} at t_ns={msg.log_time}")
             key = is_keyframe(video.format, video.data)
             if key is None:
                 # A property of the codec, so in practice this fires on the
                 # first AU, before any frame has reached the consumer.
-                raise ValueError(
-                    f"cannot locate keyframes in {video.format!r} on {canon} — "
+                raise RecordingReadError(
+                    f"{path}: cannot locate keyframes in {video.format!r} on {canon} "
+                    f"at t_ns={msg.log_time} — "
                     f"only {', '.join(KEYFRAME_FORMATS)} are parsed. Use "
                     f"Session.stream(), which decodes every frame and so needs "
                     f"no keyframe knowledge."
@@ -1778,7 +1802,7 @@ class Session:
             stats = self._sparse_stats = {"bytes_read": 0, "files_read": 0,
                                          "keyframes": 0}
         stats["files_read"] += 1
-        with open(path, "rb") as file:
+        with recording_parse_errors(str(path)), open(path, "rb") as file:
             reader = make_reader(_CountedRead(file, stats))
             video = message_class(VIDEO_SCHEMA)()
             for index, (_schema, ch, msg) in enumerate(reader.iter_messages(
@@ -1786,11 +1810,13 @@ class Session:
             )):
                 if index % 256 == 0:
                     video = message_class(VIDEO_SCHEMA)()
-                video.ParseFromString(msg.data)
+                parse_recording_message(
+                    video, msg.data,
+                    where=f"{path}: {names[ch.topic]} at t_ns={msg.log_time}")
                 key = is_keyframe(video.format, video.data)
                 if key is None:
-                    raise ValueError(
-                        f"cannot locate keyframes in {video.format!r} on "
+                    raise RecordingReadError(
+                        f"{path}: cannot locate keyframes in {video.format!r} on "
                         f"{names[ch.topic]} — unsupported sparse video codec")
                 if key:
                     stats["keyframes"] += 1
@@ -1805,7 +1831,7 @@ class Session:
                 last = previous.get(record.topic)
                 if last is not None and last.t_ns == record.t_ns:
                     if last.data != record.data:
-                        raise ValueError(
+                        raise RecordingReadError(
                             f"{record.topic}: conflicting keyframes at {record.t_ns}")
                     continue
                 previous[record.topic] = record
@@ -2304,29 +2330,32 @@ def _strip_suffix(topic: str, suffix: str) -> str:
     return topic[: -len(suffix)] if topic.endswith(suffix) else topic
 
 
-def _parse_frame_info(cam: str, t_ns: Ns, m) -> _ExposureEntry:
+def _parse_frame_info(cam: str, t_ns: Ns, m, *, source: Path | None = None) -> _ExposureEntry:
     """One current-format ``CameraFrameInfo`` -> :class:`_ExposureEntry`.
 
     A zero exposure is physically impossible and a line delay without a readout
     direction cannot be placed; the contract forbids both, so they are producer
     bugs — refused here rather than surfacing only when a row midpoint is asked for.
     """
+    where = f"{cam}{FRAME_INFO_SUFFIX}: entry at {t_ns}"
+    if source is not None:
+        where = f"{source}: {where}"
     if m.exposure_us == 0:
-        raise ValueError(
-            f"{cam}{FRAME_INFO_SUFFIX}: entry at {t_ns} has exposure_us == 0, which "
+        raise RecordingReadError(
+            f"{where} has exposure_us == 0, which "
             "the CameraFrameInfo contract forbids"
         )
     try:
         direction = ReadoutDirection(int(m.readout_direction))
     except ValueError:
-        raise ValueError(
-            f"{cam}{FRAME_INFO_SUFFIX}: entry at {t_ns} has readout_direction "
+        raise RecordingReadError(
+            f"{where} has readout_direction "
             f"{int(m.readout_direction)}, which this reader does not know — "
             "update visio-schema"
         ) from None
     if m.line_delay_ns and direction == ReadoutDirection.UNSPECIFIED:
-        raise ValueError(
-            f"{cam}{FRAME_INFO_SUFFIX}: entry at {t_ns} has line_delay_ns "
+        raise RecordingReadError(
+            f"{where} has line_delay_ns "
             f"{int(m.line_delay_ns)} with no readout direction, which the "
             "CameraFrameInfo contract forbids"
         )
