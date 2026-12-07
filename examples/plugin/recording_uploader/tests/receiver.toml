@@ -1,0 +1,81 @@
+# Scenario: the simplest setup. No bucket, so every file goes to a plain HTTP
+# receiver (like receiver.py) as an unsigned PUT, and each is checked against
+# the MD5 ETag the receiver answers.
+#
+# A scenario is a test `visio-plugin build` runs against the built module on
+# an emulated device, on every device profile the SDK knows. Nothing here
+# touches a real device or the network. The emulated device:
+#   - runs the module in the same runtime core as a real device, with the
+#     manifest's defaults in /config, then [settings] over them;
+#   - gives it a copy of [input] recordings as /recordings;
+#   - answers each HTTP request from the [[http]] stubs below, in simulated
+#     time (a minute of scenario runs in milliseconds); a request no stub
+#     matches fails with VISIO_E_NETWORK, as an unreachable server would;
+#   - records every request, log line and published message, and checks
+#     them against [expect].
+# It runs until 1 s after the last input unless `duration_ms` says otherwise.
+# docs/plugin/debugging.md ("Test scenarios") lists every key.
+#
+# The fixture card, tests/fixtures/recordings, holds two sessions:
+#   session_00001/part_0000.mcap   1000 bytes, MD5 d72d100e228b29cf999aed5ba0cf9fe1
+#   session_00001/session.json       29 bytes, MD5 8d9a00789aa644d2a408f0f919d2cf38
+#   session_00002/part_0000.mcap   1600 bytes, MD5 c93742ba20c6112da341686faef30c78
+# The emulated card lists them by name, so the plugin sends them in this
+# order. The parts are filler bytes, not real recordings: the uploader never
+# looks inside a file.
+#
+# The other scenarios each change one thing:
+#   s3                 an S3 bucket: SigV4 with UNSIGNED-PAYLOAD
+#   oss                an Aliyun OSS bucket: checked against its CRC-64
+#   unsigned_refused   a store that wants signed payloads
+#   http_first         plain http refused, so https from then on
+#   checksum_mismatch  the store's checksum differs: sent again
+#   pause              a recording starts mid-upload
+#   delete             sessions deleted once uploaded
+
+description = "every part to a plain receiver, each checked against its ETag"
+
+# Values for /config, over the manifest's defaults, as if set from the phone
+# app. Only the endpoint: no bucket. 192.168.1.10 is a made-up address on
+# the LAN; the stubs answer for it.
+[settings]
+endpoint = "http://192.168.1.10:8000"
+
+# The directory copied in as /recordings, relative to this file.
+[input]
+recordings = "fixtures/recordings"
+
+# One stub per file. `method` and `url` are globs matched against each
+# request; the first stub that matches answers it. `status` and `headers`
+# are the response; here each ETag is the file's MD5, quoted, as S3 and
+# receiver.py answer, so the plugin's checksum check passes.
+
+[[http]]
+method = "PUT"
+url = "http://192.168.1.10:8000/session_00001/part_0000.mcap"
+status = 200
+headers = { ETag = '"d72d100e228b29cf999aed5ba0cf9fe1"' }
+
+[[http]]
+method = "PUT"
+url = "http://192.168.1.10:8000/session_00001/session.json"
+status = 200
+headers = { ETag = '"8d9a00789aa644d2a408f0f919d2cf38"' }
+
+[[http]]
+method = "PUT"
+url = "http://192.168.1.10:8000/session_00002/part_0000.mcap"
+status = 200
+headers = { ETag = '"c93742ba20c6112da341686faef30c78"' }
+
+# `http`: exactly these requests, in this order, each once.
+# `logs`: each a substring of some log line ("<file>: <n> bytes, checksum
+# verified"); `logs_absent`: a substring of none, so no file went unchecked.
+# `data_files`: files left in /data (the ledger was written).
+# `published`: at least this many messages on the plugin's output.
+[expect]
+http = ["PUT http://192.168.1.10:8000/session_00001/part_0000.mcap", "PUT http://192.168.1.10:8000/session_00001/session.json", "PUT http://192.168.1.10:8000/session_00002/part_0000.mcap"]
+logs = ["checksum verified"]
+logs_absent = ["no store checksum"]
+data_files = ["ledger"]
+published = { "uploader/status" = 3 }

@@ -1,0 +1,37 @@
+# RV1106 standalone egos.
+#
+# The single source of these numbers: the SDK checks plugins against them,
+# and a device of this class runs them and reports [limits] as
+# PluginState.limits. Starting values, to be measured on the board
+# (docs/plugin/limits.md).
+name = "rv1106-ego"
+description = "RV1106 standalone ego"
+
+# PluginLimits, as the device reports it.
+[limits]
+abi_versions = [0]
+features = []
+max_package_bytes = 2097152
+max_memory_kb = 1024
+max_storage_kb = 2048
+cpu_budget_percent = 10
+cpu_window_ms = 10000
+max_http_in_flight = 2
+max_config_bytes = 8192
+max_output_topics = 16
+max_sound_bytes = 262144
+
+# The host core's own limits (visio_schema/plugin/host.hpp Limits).
+[runtime]
+stack_kb = 64
+instructions_per_call = 20000000   # about 200 ms at the speed below
+max_digests_in_flight = 2
+max_timers = 32
+max_open_files = 16
+queue_bytes = 262144
+log_lines_per_second = 20
+
+# The fast interpreter's speed on this board, so the host can turn exact
+# instruction counts into a CPU estimate. PROVISIONAL until measured.
+[measured]
+instructions_per_ms = 100000

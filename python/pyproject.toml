@@ -57,6 +57,9 @@ dependencies = [
     # that reads the contract but not the artifacts the contract describes
     # would push every consumer to add the extra anyway. ~4 MB, not ~600.
     "cryptography>=42",
+    # plugin.toml, the limit profiles and test scenarios (`visio-plugin`);
+    # tomllib is stdlib from 3.11.
+    "tomli>=2.0; python_version < '3.11'",
 ]
 
 [project.optional-dependencies]
@@ -146,6 +149,9 @@ visio-decrypt = "visio_schema.mcap.decrypt:run"
 # under the fleet key. In-package so the repair desk's `pip install visio-schema`
 # is the whole setup.
 visio-diag = "visio_schema.diag.cli:run"
+# Build, test and manage device plugins (docs/plugin/). The SDK it compiles
+# against ships in the package (visio_schema/plugin/sdk).
+visio-plugin = "visio_schema.plugin.cli:run"
 
 [project.urls]
 Homepage = "https://github.com/General-Intelligence-Labs/visio-schema"

@@ -1,0 +1,89 @@
+# imu_motion: angular rate and still/moving events from every IMU on the rig.
+#
+# plugin.toml is the plugin's manifest: who it is, what it may read and
+# publish, how much it may use, and which settings a user can change. The SDK
+# copies it into the package, and the device enforces it: a topic the
+# manifest does not subscribe to never reaches the plugin, and an output it
+# does not declare cannot be published. Every key is described in
+# docs/plugin/manifest.md.
+
+# The plugin's identity. `id` is a reverse-DNS name that never changes: a
+# package with the same id replaces this plugin and keeps its /data; one with
+# another id replaces it and deletes its data. `version` is a semantic
+# version; it, `name`, `author` and `description` are shown to the user.
+id = "com.gilabs.example.imu-motion"
+name = "IMU motion"
+version = "1.0.0"
+author = "General Intelligence Labs"
+description = "Publishes each IMU's angular rate and its still/moving transitions, and counts the day's movements in /data."
+# The plugin ABI this module was built for (visio_plugin.h's
+# VISIO_ABI_VERSION). A device that does not run this ABI refuses the package.
+abi_version = 0
+
+# What the plugin may use. Both are checked at install against the device's
+# limits (docs/plugin/limits.md) and enforced while it runs.
+[resources]
+# The WebAssembly memory the module may grow to, in KiB: its heap, globals
+# and buffers. This plugin's tables and 4 KiB payload buffer need far less.
+memory_kb = 512
+# The quota of /data, the plugin's own directory, in KiB. counters.json is
+# under 100 bytes.
+storage_kb = 16
+
+# Each [[subscribe]] is one topic pattern the plugin reads. "*" matches one
+# path segment and "**" any number of them, so "**/imu/*/quat" matches
+# /head/imu/0/quat on the device itself and /gripper_l/imu/0/quat from a
+# limb on a rig. For each match the plugin gets a VISIO_EVENT_TOPIC, then its
+# messages as VISIO_EVENT_MESSAGE (docs/plugin/streams.md).
+[[subscribe]]
+topic = "**/imu/*/quat"
+# The device delivers at most 50 messages a second per matching topic, and
+# drops the rest before they reach the plugin. Plenty to follow a turn.
+max_rate_hz = 50
+
+# Each [[outputs]] is a topic the plugin may publish, as a pattern; the
+# plugin names the actual topic at run time with visio_output_str(). Every
+# output lands under /<device>/plugin/, joins the device's announce, and is
+# recorded with the device's own topics.
+#
+# /<device>/plugin/<source>/angular_rate, one per IMU source: "*" lets the
+# plugin pick <source> ("head", "gripper_l") as sources appear.
+[[outputs]]
+topic = "*/angular_rate"
+# The message type published there: one of visio-schema's.
+schema_name = "visio_schema.v1.geometry.Twist"
+
+# A type of the plugin's own (motion.proto). The build compiles the proto
+# into the module and carries its descriptor in the package, so the phone
+# app, Foxglove and a recording's readers can decode it like any other topic.
+[[outputs]]
+topic = "motion"
+schema_name = "com.gilabs.example.imu_motion.MotionEvent"
+
+# Each [[settings]] becomes a field in the phone app's form for this plugin,
+# and a file /config/<key> holding its value as text. A client changing one
+# rewrites the file and sends the plugin VISIO_EVENT_CONFIG_CHANGED.
+[[settings]]
+key = "moving_rad_s"
+label = "Moving above (rad/s)"
+# number, string, url or bool: what the app's form offers for it.
+type = "number"
+# The value until someone changes it (always a string in the manifest).
+default = "0.5"
+description = "Smoothed angular speed above which an IMU counts as moving."
+
+[[settings]]
+key = "still_rad_s"
+label = "Still below (rad/s)"
+type = "number"
+default = "0.2"
+description = "Smoothed angular speed below which a moving IMU counts as still again."
+
+# How `visio-plugin build` compiles the module: the C sources, and the
+# plugin's own protos, which it generates nanopb bindings for (motion.pb.h,
+# with motion.options applied) and whose descriptors it puts in the package.
+# visio-schema's own bindings (twist.pb.h, quaternion.pb.h...) and nanopb are
+# compiled in as far as the sources include them.
+[build]
+sources = ["main.c"]
+protos = ["motion.proto"]

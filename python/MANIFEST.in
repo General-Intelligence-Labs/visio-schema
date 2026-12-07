@@ -14,6 +14,8 @@ include visio_schema/display/ego_layout.json
 # settings QR straight out of `pip install visio-schema`.
 include visio_schema/crypto/fleet_key.pem
 recursive-include visio_schema/display/static *
+# The plugin SDK: the C header and runtime, and the boards' limit profiles.
+recursive-include visio_schema/plugin/sdk *.h *.c *.toml
 
 # Native `_creader` extension sources (sdist; not needed in a built wheel).
 include setup.py

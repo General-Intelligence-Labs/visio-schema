@@ -12,3 +12,12 @@
 [submodule "third_party/mcap"]
 	path = third_party/mcap
 	url = https://github.com/foxglove/mcap.git
+# WebAssembly Micro Runtime for the plugin host core (cpp/src/plugin). PINNED to
+# WAMR-2.4.6, the runtime the firmware's plugin host runs: the SDK's host tests
+# mean "behaves the same on a device" only at the same pin. The build compiles a
+# patched copy of core/iwasm/interpreter/wasm_interp_fast.c (instruction meter
+# readback) and fails loudly if that patch stops applying, so a bump is checked.
+[submodule "third_party/wamr"]
+	path = third_party/wamr
+	url = https://github.com/bytecodealliance/wasm-micro-runtime.git
+	shallow = true

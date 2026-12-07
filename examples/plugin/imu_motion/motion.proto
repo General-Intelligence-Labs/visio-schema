@@ -1,0 +1,25 @@
+// The imu_motion example's own output type.
+//
+// A plugin may publish messages of a type that is not part of visio-schema.
+// List the .proto under [build] protos in plugin.toml: the build generates its
+// nanopb bindings (motion.pb.h, which main.c includes) and puts its
+// descriptor in the package. The device announces the topic with that
+// descriptor, so the phone app, Foxglove and anyone reading the recording
+// decode it like any other topic, without knowing this file.
+//
+// Give it a package of your own (here, the plugin's reverse-DNS id) so its
+// full name, com.gilabs.example.imu_motion.MotionEvent, cannot collide with
+// another plugin's or visio-schema's. That full name is the schema_name in
+// plugin.toml and in main.c's visio_output_str call.
+syntax = "proto3";
+
+package com.gilabs.example.imu_motion;
+
+// An IMU started or stopped moving. The message's capture time is the IMU
+// sample that crossed the threshold, so in a recording the event sits exactly
+// at that sample.
+message MotionEvent {
+  string source = 1;      // the topic's first segment, e.g. "head"
+  bool moving = 2;        // true: it started moving; false: it is still again
+  float speed_rad_s = 3;  // the smoothed angular speed at the crossing
+}

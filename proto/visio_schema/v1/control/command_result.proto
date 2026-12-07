@@ -18,6 +18,7 @@ package visio_schema.v1.control;
 import "visio_schema/v1/control/camera_sensor.proto";
 import "visio_schema/v1/control/required_devices.proto";
 import "visio_schema/v1/control/notice_pack.proto";
+import "visio_schema/v1/control/plugin.proto";
 import "visio_schema/v1/sensor/capture_state.proto";
 
 // One Wi-Fi access point seen in a scan.
@@ -545,6 +546,9 @@ message DeviceState {
   // could never open, instead of letting that surface in a factory as an
   // unexplained "bad_envelope" on a rig.
   string seal_key_id = 37;
+
+  // The device's plugin. Absent when the firmware has no plugin support.
+  PluginState plugin = 60;
 }
 
 // The single ack a device emits per Command on /<device>/command_result.
@@ -569,7 +573,8 @@ message CommandResult {
 
   // Command-specific return data. Setters + GetState return `state`; ScanWifi
   // returns `scan`; ListRecordings returns `recordings`; OpenRecordingFile
-  // returns `file_open`; start/stop/identify leave payload unset.
+  // returns `file_open`; PluginCommand DESCRIBE returns `plugin_description`;
+  // start/stop/identify leave payload unset.
   oneof payload {
     DeviceState       state      = 10;
     WifiScanResults   scan       = 11;
@@ -578,6 +583,7 @@ message CommandResult {
     Snapshot          snapshot   = 14;
     IngestSignature   ingest_signature   = 15;
     IngestCredentials ingest_credentials = 16;
+    PluginDescription plugin_description = 17;
   }
 }
 

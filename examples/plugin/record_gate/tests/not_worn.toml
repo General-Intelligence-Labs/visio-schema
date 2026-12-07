@@ -1,0 +1,61 @@
+# Scenario: the device lies still, so the start button does not record;
+# the plugin plays its not_worn sound and logs why instead.
+#
+# worn.toml explains the scenario format; docs/plugin/debugging.md lists
+# every key.
+
+description = "lying still: no recording, the not_worn notice"
+
+# Six samples of the same orientation (a fixed 0.2 rad turn about the
+# vertical axis), 20 ms apart: the IMU reports, but nothing moves. Between
+# any two of them the angle is 0, under worn_rad_s, so main.c never sets
+# last_moved_ns.
+
+[[input.message]]
+at_ms = 1000
+topic = "/head/imu/0/quat"
+schema = "visio_schema.v1.ros.geometry_msgs.Quaternion"
+value = { z = 0.1, w = 1.0 }
+
+[[input.message]]
+at_ms = 1020
+topic = "/head/imu/0/quat"
+schema = "visio_schema.v1.ros.geometry_msgs.Quaternion"
+value = { z = 0.1, w = 1.0 }
+
+[[input.message]]
+at_ms = 1040
+topic = "/head/imu/0/quat"
+schema = "visio_schema.v1.ros.geometry_msgs.Quaternion"
+value = { z = 0.1, w = 1.0 }
+
+[[input.message]]
+at_ms = 1060
+topic = "/head/imu/0/quat"
+schema = "visio_schema.v1.ros.geometry_msgs.Quaternion"
+value = { z = 0.1, w = 1.0 }
+
+[[input.message]]
+at_ms = 1080
+topic = "/head/imu/0/quat"
+schema = "visio_schema.v1.ros.geometry_msgs.Quaternion"
+value = { z = 0.1, w = 1.0 }
+
+[[input.message]]
+at_ms = 1100
+topic = "/head/imu/0/quat"
+schema = "visio_schema.v1.ros.geometry_msgs.Quaternion"
+value = { z = 0.1, w = 1.0 }
+
+# The switch closes.
+[[input.button]]
+at_ms = 2000
+id = "recording_start"
+
+# No command; the not_worn sound; and main.c's log line
+# "start: not worn, nothing moved for 5 s". `logs` entries are substrings:
+# each must appear in some log line.
+[expect]
+commands = []
+sounds = ["not_worn"]
+logs = ["not worn"]

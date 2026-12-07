@@ -1,0 +1,28 @@
+# A test scenario: `visio-plugin build` runs every tests/*.toml against the
+# built module on the host, on every board's limit profile, with the same
+# plugin core the device runs. The build fails if an expectation is not met,
+# or if the plugin traps, drops messages or goes over a CPU or memory limit.
+# The format is in docs/plugin/debugging.md ("Test scenarios").
+description = "a head turn is one movement; a still gripper is none"
+
+# The input: a recording replayed on its own capture clock, as the device
+# would deliver it. fixtures/make_fixtures.py writes it: two IMUs at 50 Hz for
+# 4 s. The head is still, turns about z at 2 rad/s from 1 s to 2 s, and is
+# still again; the gripper (a limb, /gripper_l/...) never moves.
+[input]
+mcap = "fixtures/turn.mcap"
+
+# What must be true when the scenario ends. A key left out is not checked.
+[expect]
+# At least this many messages per output (names are relative to
+# /<device>/plugin/). The rate is thinned to 25 Hz per source, so 4 s gives
+# about 100 per IMU; 90 leaves room for the first sample, which has nothing
+# to be differenced against. Two motion events: the head starting to move
+# (about 40 ms into the turn) and stopping (about 0.2 s after it, once the
+# smoothed speed falls below 0.2 rad/s). The gripper never crosses a threshold.
+published = { "head/angular_rate" = 90, "gripper_l/angular_rate" = 90, motion = 2 }
+# Each a substring of some line of the plugin's log: update_motion logs
+# "head moving (… rad/s)" and "head still (… rad/s)".
+logs = ["head moving", "head still"]
+# Files left in /data: save_counters wrote the day's counters.
+data_files = ["counters.json"]

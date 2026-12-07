@@ -1,0 +1,135 @@
+# recording_uploader: every recording part to a bucket, one whole-file PUT each.
+#
+# plugin.toml is the plugin's manifest: who it is, what it may read and do,
+# what it publishes and which settings a user can change. The SDK copies it
+# into the package and the device enforces it. Every key is described in
+# docs/plugin/manifest.md; the imu_motion example's manifest explains the
+# common ones in more detail.
+
+# The plugin's identity, shown to the user. `id` never changes between
+# versions: a package with the same id replaces this plugin and keeps its
+# /data, so an updated uploader keeps its ledger and does not send
+# everything again.
+id = "com.gilabs.example.recording-uploader"
+name = "Recording uploader"
+version = "1.0.0"
+author = "General Intelligence Labs"
+description = "Uploads each recording part to an S3-compatible bucket or a plain HTTP receiver, checked against the store's own checksum, yielding to recording."
+# The plugin ABI this module was built for (visio_plugin.h's VISIO_ABI_VERSION).
+abi_version = 0
+# The plugin makes HTTP(S) requests. Without this, visio_http_request returns
+# VISIO_E_PERMISSION.
+network = true
+
+[resources]
+# The WebAssembly memory the module may grow to, in KiB: the parts table
+# (512 entries of about 150 bytes), the slots and a 4 KiB request buffer.
+memory_kb = 512
+# Its /data quota, in KiB: the ledger (one line of about 100 bytes per file
+# sent, so some 2,500 files) and the tiny learned file. A plugin that runs
+# for months should trim its ledger; this example does not.
+storage_kb = 256
+
+# The device's own capture state: uploads pause while it records.
+# "*" is one path segment, so this matches /<device>/capture_state. (On a
+# rig's head it matches each limb's too; see main.c's header.)
+[[subscribe]]
+topic = "*/capture_state"
+
+# The plugin's progress, as /<device>/plugin/uploader/status: an
+# UploaderStatus of the plugin's own (status.proto, listed under [build]).
+[[outputs]]
+topic = "uploader/status"
+schema_name = "com.gilabs.example.recording_uploader.UploaderStatus"
+
+# Each [[settings]] is a field in the phone app's form for this plugin and a
+# file /config/<key> holding its value as text; main.c's load_settings reads
+# them. A setting without a `type` is a string, and one without a `default`
+# is empty until set. Configure them from the app, or from a computer:
+#   visio-plugin configure --host <device> endpoint=https://... bucket=...
+
+# The store's base URL. Only its scheme and host[:port] are used.
+# With no endpoint set the plugin uploads nothing.
+[[settings]]
+key = "endpoint"
+label = "Endpoint"
+type = "url"
+description = "The store's endpoint, e.g. https://s3.us-east-1.amazonaws.com, or a receiver's base URL."
+
+# With a bucket, requests go to it and are signed (SigV4) with the keys
+# below. Without one, each file is a plain unsigned PUT to the endpoint.
+[[settings]]
+key = "bucket"
+label = "Bucket"
+description = "Empty: a plain HTTP PUT to the endpoint, no signature."
+
+# The bucket's region, part of the signature (e.g. eu-west-1, cn-beijing).
+[[settings]]
+key = "region"
+label = "Region"
+default = "us-east-1"
+
+# The store's access key pair. Give the device a key that may only write to
+# this bucket: anyone holding the device could use it.
+[[settings]]
+key = "access_key"
+label = "Access key id"
+
+# `secret = true`: the device never sends the value back to any client;
+# `visio-plugin status` shows it only as "(set)".
+[[settings]]
+key = "secret_key"
+label = "Secret access key"
+secret = true
+
+# Put before every key, so several devices can share a bucket.
+[[settings]]
+key = "prefix"
+label = "Key prefix"
+description = "Prepended to <session>/<file>, e.g. fleet/ego-17/."
+
+[[settings]]
+key = "path_style"
+label = "Path-style URLs"
+type = "bool"
+default = "false"
+description = "endpoint/bucket/key instead of bucket.endpoint/key (MinIO and the like)."
+
+# "https" (anything other than "http-first" counts as https), or
+# "http-first". The trade-off is speed against privacy: TLS costs CPU, which
+# matters on a small device, and plain http sends the recording readable to
+# anyone on the path. Use http-first only on a network you trust.
+[[settings]]
+key = "transport"
+label = "Transport"
+default = "https"
+description = "https, or http-first: plain http, then https after a refusal. On the RV1106 over USB plain http runs about 15 MiB/s against 8.4 with TLS, but the bytes cross the network readable; on the head TLS costs about 2 %."
+
+# Files in flight at once, 1 to 8. The device's own limit on requests in
+# flight (docs/plugin/limits.md) caps it further; past it a request is
+# refused and the part waits.
+[[settings]]
+key = "parallel"
+label = "Parts in flight"
+type = "number"
+default = "1"
+description = "Up to the device's max_http_in_flight. The RV1106 is CPU-bound with one; more only helps a high-latency link."
+
+# Off by default: deleting is always the user's explicit choice.
+[[settings]]
+key = "delete_uploaded_sessions"
+label = "Delete uploaded sessions"
+type = "bool"
+default = "false"
+description = "Remove a session from the card once the store has confirmed every part of it."
+
+# How `visio-plugin build` compiles the module.
+[build]
+sources = ["main.c"]
+# Leave nanopb and visio-schema's generated bindings out: main.c reads and
+# writes its messages with the SDK's visio_pb.h instead.
+nanopb = false     # visio_pb.h is enough
+# The plugin's own message type. With nanopb off no C bindings are
+# generated for it (main.c writes UploaderStatus by field number); its
+# descriptor still goes into the package so clients can decode the topic.
+protos = ["status.proto"]

@@ -114,6 +114,19 @@ target_include_directories(visio_schema PRIVATE
 target_compile_definitions(visio_schema PUBLIC PB_ENABLE_MALLOC)
 add_library(visio::schema ALIAS visio_schema)
 
+# ---- the plugin host core (WAMR) ---------------------------------------------
+# On for this repo's own builds (tests, `make plugin-host`); off for a consumer
+# unless it asks, as the firmware does for umi_plugin.
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  set(_plugin_host_default ON)
+else()
+  set(_plugin_host_default OFF)
+endif()
+option(VISIO_SCHEMA_PLUGIN_HOST "Build the plugin host core (WAMR)" ${_plugin_host_default})
+if(VISIO_SCHEMA_PLUGIN_HOST)
+  add_subdirectory(src/plugin)
+endif()
+
 # ---- tests (top-level host builds only; skipped when cross-compiling) -------
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT CMAKE_CROSSCOMPILING)
   include(FetchContent)
@@ -190,6 +203,18 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT CMAKE_CROSSCOMPILI
   # Bound each test so a hung endpoint/thread join fails the test instead of
   # wedging CI (these tests spawn I/O threads + ptys/sockets).
   gtest_discover_tests(visio_schema_tests PROPERTIES TIMEOUT 60)
+
+  # The plugin host core's own pieces: no plugin module needed. Whole plugins
+  # run through the core in the SDK's tests (python/tests/plugin).
+  if(VISIO_SCHEMA_PLUGIN_HOST)
+    add_executable(visio_plugin_tests
+      tests/plugin/test_digest.cc
+      tests/plugin/test_files.cc
+      tests/plugin/test_requests.cc)
+    target_include_directories(visio_plugin_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(visio_plugin_tests PRIVATE visio_plugin_core GTest::gtest_main)
+    gtest_discover_tests(visio_plugin_tests PROPERTIES TIMEOUT 30)
+  endif()
 
   # The firmware fault contracts use Linux /proc and libc interposition.
   # Isolate them from the portable functional suite (also run on macOS).

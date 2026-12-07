@@ -6,6 +6,39 @@ bump the MINOR version.
 
 ## Unreleased
 
+### Plugins (ABI 0, preview)
+
+A device can run one user-installed WebAssembly plugin, with the phone app's
+rights: it reads topics, publishes its own, sends commands, makes HTTP(S)
+requests, reads and deletes recordings, plays its own sounds and may own the
+recording switch.
+
+- Wire: `control/plugin.proto` with `PluginCommand` (`Command.plugin`, tag 58:
+  install by BEGIN / WRITE / COMMIT, remove, enable, disable, configure,
+  describe), `PluginState` with its limits and counters
+  (`DeviceState.plugin`, tag 60) and `PluginDescription`
+  (`CommandResult.plugin_description`, tag 17). Older firmware omits
+  `DeviceState.plugin`, which is how a client tells it has no plugin
+  support; older clients ignore all of it. See
+  [docs/protocol/plugins.md](docs/protocol/plugins.md).
+- The plugin ABI: `plugin/abi.proto` (events, error codes, HTTP, digests) and
+  `plugin/manifest.proto` (the manifest and the `.vplugin` package). ABI 0 is
+  a preview and may still change; ABI 1 will be frozen.
+- The plugin SDK in the Python package (`visio_schema.plugin`): the
+  `visio-plugin` command (`new`, `toolchain`, `build`, `test`, `inspect`, and
+  `status` / `install` / `remove` / `enable` / `disable` / `configure` /
+  `logs` against a device), the C headers (`visio_plugin.h`, `visio_pb.h`,
+  `visio_sha256.h`), the board limit profiles, and the host test runner that
+  checks and tests every plugin per board at build time.
+- `libvisio_plugin_host` (`cpp/src/plugin`, `make plugin-host`): the plugin
+  runtime core, on WAMR 2.4.6 with an exact instruction meter, shared by the
+  device firmware and the host test runner. Not yet in the published wheels:
+  build it from a checkout.
+- Three examples under `examples/plugin/`: `imu_motion`, `record_gate`,
+  `recording_uploader`.
+
+Docs: [docs/plugin/](docs/plugin/README.md).
+
 ### Ingest API: optional upload reports
 
 Add `POST /v1/uploads/{upload_id}/report` to the Ingest API

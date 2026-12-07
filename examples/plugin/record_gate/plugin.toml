@@ -1,0 +1,109 @@
+# record_gate: the recording switch, decided by the plugin.
+#
+# plugin.toml is the plugin's manifest: who it is, what it may read, what it
+# may do and which settings a user can change. The SDK copies it into the
+# package and the device enforces it. Every key is described in
+# docs/plugin/manifest.md; the imu_motion example's manifest explains the
+# common ones in more detail.
+
+# The plugin's identity, shown to the user. `id` never changes between
+# versions: a package with the same id replaces this plugin and keeps its
+# /data.
+id = "com.gilabs.example.record-gate"
+name = "Record gate"
+version = "1.0.0"
+author = "General Intelligence Labs"
+description = "Takes over the recording switch: records only when the device is worn, and says why when it will not."
+# The plugin ABI this module was built for (visio_plugin.h's VISIO_ABI_VERSION).
+abi_version = 0
+
+# While the plugin runs, the switch and the recording buttons only publish
+# their ButtonEvents; this plugin decides what they do.
+#
+# Without this key the switch keeps starting and stopping recordings itself,
+# and the plugin would only watch. With it, the plugin must send
+# start_recording / stop_recording itself (main.c's command()). When the
+# plugin is not running, the switch works as usual again
+# (docs/plugin/streams.md, "The recording switch").
+record_switch = true
+
+[resources]
+# The WebAssembly memory the module may grow to, in KiB. This plugin's state
+# is a few small tables and a 2 KiB payload buffer; 256 KiB is ample.
+memory_kb = 256
+# Its /data quota, in KiB. This plugin writes nothing there.
+storage_kb = 4
+
+# The three kinds of topic the plugin reads. "*" matches one path segment,
+# "**" any number, so each pattern matches the device's own topic and, on a
+# rig's head, the same topic of every limb (e.g. /gripper_l/button).
+
+# ButtonEvents: the recording switch and buttons (the start and stop ids),
+# and any other button. main.c acts on the two ids in its settings.
+[[subscribe]]
+topic = "**/button"
+
+# CaptureState: whether the device is already recording, so a second start
+# is not sent.
+[[subscribe]]
+topic = "**/capture_state"
+
+# IMU orientations, for the worn check. Only the topics that carry one
+# Quaternion per message are used (see "A limitation" in main.c).
+[[subscribe]]
+topic = "**/imu/*/quat"
+# At most 25 messages a second per IMU reach the plugin; the device drops
+# the rest. Telling still from moving needs far fewer than the IMU's full
+# rate, and fewer events cost the plugin less CPU.
+max_rate_hz = 25
+
+# Each [[settings]] is a field in the phone app's form for this plugin and a
+# file /config/<key> holding its value as text. main.c's load_settings reads
+# them at start and again on VISIO_EVENT_CONFIG_CHANGED. A setting without a
+# `type` is a string.
+
+[[settings]]
+key = "start_id"
+label = "Start button id"
+default = "recording_start"
+description = "The ButtonEvent id that asks to record: the switch closing, or a start button."
+
+# The ButtonEvent id that asks to stop: the switch opening, or a stop
+# button. A stop is always sent, worn or not.
+[[settings]]
+key = "stop_id"
+label = "Stop button id"
+default = "recording_stop"
+
+# How recently an IMU must have moved for the device to count as worn, in
+# seconds before the start press.
+[[settings]]
+key = "worn_window_s"
+label = "Worn if it moved within (s)"
+type = "number"
+default = "5"
+
+# The angular speed that counts as moving, in rad/s. A device on a table
+# reads close to 0 (sensor noise); a head that is worn rarely stays below
+# 0.1 rad/s for five seconds.
+[[settings]]
+key = "worn_rad_s"
+label = "Moving above (rad/s)"
+type = "number"
+default = "0.1"
+description = "Angular speed between two IMU samples that counts as the device moving."
+
+# The plugin's own sounds: a name main.c passes to visio_play_sound_str, and
+# the WAV in the package. Each is 16 kHz mono 16-bit PCM
+# (docs/plugin/package.md, "Sounds"); sounds/make_sounds.py generates these
+# two. The device plays them at its notice volume, and not at all when muted.
+[sounds]
+not_worn = "sounds/not_worn.wav"
+refused = "sounds/refused.wav"
+
+# How `visio-plugin build` compiles the module.
+[build]
+sources = ["main.c"]
+# Leave nanopb and visio-schema's generated bindings out: main.c reads and
+# writes its few fields with the SDK's visio_pb.h instead.
+nanopb = false  # visio_pb.h is enough for these messages

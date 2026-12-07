@@ -1,0 +1,50 @@
+# Scenario: an AWS S3 bucket. Each PUT goes to the virtual-hosted URL
+# https://<bucket>.<endpoint>/<prefix><session>/<file>, signed with SigV4 and
+# x-amz-content-sha256: UNSIGNED-PAYLOAD, and is checked against the MD5
+# ETag S3 answers for a single PUT.
+#
+# receiver.toml explains the scenario format and the fixture card;
+# docs/plugin/debugging.md lists every key. A scenario checks which requests
+# were made, not their headers. The same setup is driven from Python in
+# visio-schema's python/tests/plugin/test_plugin_examples.py
+# (test_uploader_sigv4_is_aws_sigv4), which checks each request's signature
+# against an independent SigV4.
+
+description = "S3: virtual-hosted, SigV4 with UNSIGNED-PAYLOAD, MD5 ETag"
+
+# The access key pair is AWS's documentation example, not a real key.
+[settings]
+endpoint = "https://s3.us-east-1.amazonaws.com"
+bucket = "rigs"
+region = "us-east-1"
+access_key = "AKIDEXAMPLE"
+secret_key = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"
+prefix = "fleet/"
+
+[input]
+recordings = "fixtures/recordings"
+
+# The bucket moves into the host name; the prefix starts the key.
+
+[[http]]
+method = "PUT"
+url = "https://rigs.s3.us-east-1.amazonaws.com/fleet/session_00001/part_0000.mcap"
+status = 200
+headers = { ETag = '"d72d100e228b29cf999aed5ba0cf9fe1"' }
+
+[[http]]
+method = "PUT"
+url = "https://rigs.s3.us-east-1.amazonaws.com/fleet/session_00001/session.json"
+status = 200
+headers = { ETag = '"8d9a00789aa644d2a408f0f919d2cf38"' }
+
+[[http]]
+method = "PUT"
+url = "https://rigs.s3.us-east-1.amazonaws.com/fleet/session_00002/part_0000.mcap"
+status = 200
+headers = { ETag = '"c93742ba20c6112da341686faef30c78"' }
+
+# Each file once, in order, over https (the endpoint's scheme), verified.
+[expect]
+http = ["PUT https://rigs.s3.us-east-1.amazonaws.com/fleet/session_00001/part_0000.mcap", "PUT https://rigs.s3.us-east-1.amazonaws.com/fleet/session_00001/session.json", "PUT https://rigs.s3.us-east-1.amazonaws.com/fleet/session_00002/part_0000.mcap"]
+logs = ["checksum verified"]

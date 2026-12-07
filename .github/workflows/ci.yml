@@ -149,7 +149,26 @@ jobs:
           pip install -e "python${{ matrix.extra }}"
           python -c "from visio_schema.transport import HAVE_NATIVE; assert HAVE_NATIVE, 'native _creader not built'"
 
+      # The plugin SDK's tests compile plugins with the pinned wasi-sdk and run
+      # them on the host core. Both are built here, and VISIO_PLUGIN_TESTS=require
+      # turns their skip into a failure, so a missing toolchain cannot pass for
+      # green. wasi-sdk comes from its GitHub release, SHA-256 checked, cached
+      # by version.
+      - name: Plugin host core
+        if: matrix.extra != ''
+        run: make plugin-host
+      - uses: actions/cache@v4
+        if: matrix.extra != ''
+        with:
+          path: ~/.cache/visio-plugin
+          key: wasi-sdk-34-${{ runner.os }}-${{ runner.arch }}
+      - name: wasi-sdk
+        if: matrix.extra != ''
+        run: visio-plugin toolchain
+
       - run: make pytest
+        env:
+          VISIO_PLUGIN_TESTS: ${{ matrix.extra != '' && 'require' || '' }}
 
       - name: pytest (pure-python fallback)
         run: cd python && VISIO_NO_NATIVE=1 python -m pytest tests -q

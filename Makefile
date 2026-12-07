@@ -40,7 +40,7 @@ NANOPB_OPTIONS := proto/nanopb.options
 NANOPB_WKT_INC := third_party/nanopb/generator/proto
 FOXGLOVE_PROTO := third_party/foxglove-sdk/schemas/proto
 
-.PHONY: lint breaking gen gen-ts ts-build ts-check ts-test test pytest tools-test cpp wheel sdist dist clean help
+.PHONY: lint breaking gen gen-ts ts-build ts-check ts-test test pytest tools-test cpp plugin-host wheel sdist dist clean help
 
 help:
 	@echo "make lint      - lint protos"
@@ -54,6 +54,7 @@ help:
 	@echo "make pytest    - run the Python codec tests (python/tests)"
 	@echo "make tools-test - run the standalone tools' tests (tools/)"
 	@echo "make cpp       - build + run the C++ codec tests (cpp/)"
+	@echo "make plugin-host - build libvisio_plugin_host (the plugin SDK's host runner) into cpp/build/plugin-host"
 	@echo "make wheel     - build the combined visio-schema wheel (gen + codec)"
 	@echo "make sdist     - build the source distribution (sdist)"
 	@echo "make dist      - build sdist + wheel (PyPI artifacts) into dist/"
@@ -246,6 +247,12 @@ cpp: gen
 	cmake -S cpp -B cpp/build
 	cmake --build cpp/build -j
 	ctest --test-dir cpp/build --output-on-failure
+
+# The plugin host core as the shared library the SDK's host runner loads
+# (visio_schema/plugin/host.py looks here in a checkout). Needs only WAMR.
+plugin-host:
+	cmake -S cpp/src/plugin -B cpp/build/plugin-host -DCMAKE_BUILD_TYPE=Release
+	cmake --build cpp/build/plugin-host -j --target visio_plugin_host
 
 # One distributable wheel straight from the package tree (generated bindings
 # + hand-written codec already live together under python/visio_schema).

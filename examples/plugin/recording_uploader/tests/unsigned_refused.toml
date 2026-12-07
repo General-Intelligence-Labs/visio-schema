@@ -1,0 +1,57 @@
+# Scenario: a store that refuses UNSIGNED-PAYLOAD. The first PUT is refused
+# with S3's XAmzContentSHA256Mismatch error; the plugin learns that the store
+# wants signed payloads, and from then on computes each file's SHA-256 first
+# (visio_digest, no request) and sends it signed. The refused file is sent
+# again straight away.
+#
+# receiver.toml explains the scenario format and the fixture card;
+# docs/plugin/debugging.md lists every key.
+
+description = "a store refusing UNSIGNED-PAYLOAD gets the part's SHA-256"
+
+[settings]
+endpoint = "https://s3.us-east-1.amazonaws.com"
+bucket = "rigs"
+access_key = "AKIDEXAMPLE"
+secret_key = "secret"
+prefix = "fleet/"
+
+[input]
+recordings = "fixtures/recordings"
+
+# The refusal: any PUT under fleet/, answered 403 with S3's error body, once
+# (`times = 1`). Every later request falls through to the stubs below. The
+# plugin reads the error body to tell this refusal from others.
+[[http]]
+method = "PUT"
+url = "https://rigs.s3.us-east-1.amazonaws.com/fleet/*"
+status = 403
+body = "<Error><Code>XAmzContentSHA256Mismatch</Code></Error>"
+times = 1
+
+[[http]]
+method = "PUT"
+url = "https://rigs.s3.us-east-1.amazonaws.com/fleet/session_00001/part_0000.mcap"
+status = 200
+headers = { ETag = '"d72d100e228b29cf999aed5ba0cf9fe1"' }
+
+[[http]]
+method = "PUT"
+url = "https://rigs.s3.us-east-1.amazonaws.com/fleet/session_00001/session.json"
+status = 200
+headers = { ETag = '"8d9a00789aa644d2a408f0f919d2cf38"' }
+
+[[http]]
+method = "PUT"
+url = "https://rigs.s3.us-east-1.amazonaws.com/fleet/session_00002/part_0000.mcap"
+status = 200
+headers = { ETag = '"c93742ba20c6112da341686faef30c78"' }
+
+# The first file twice (refused, then signed), then the others, signed.
+# visio-schema's python/tests/plugin/test_plugin_examples.py drives the same
+# case from Python (test_uploader_signs_the_payload_when_the_store_asks) and
+# checks that the later requests carry each file's real SHA-256 and a
+# matching signature.
+[expect]
+http = ["PUT https://rigs.s3.us-east-1.amazonaws.com/fleet/session_00001/part_0000.mcap", "PUT https://rigs.s3.us-east-1.amazonaws.com/fleet/session_00001/part_0000.mcap", "PUT https://rigs.s3.us-east-1.amazonaws.com/fleet/session_00001/session.json", "PUT https://rigs.s3.us-east-1.amazonaws.com/fleet/session_00002/part_0000.mcap"]
+logs = ["payload signed", "checksum verified"]

@@ -88,6 +88,7 @@ Use this to change the schema, build the native reader, or run the test suite. C
 git clone https://github.com/General-Intelligence-Labs/visio-schema
 cd visio-schema
 git submodule update --init third_party/nanopb third_party/foxglove-sdk third_party/mcap
+git submodule update --init third_party/wamr   # only for plugins: the host core (`make plugin-host`)
 
 npm install -g @bufbuild/buf        # or: npm install && export PATH="$PATH:$(pwd)/node_modules/.bin"
 make gen                            # generate Python + C++ (nanopb) bindings in-tree

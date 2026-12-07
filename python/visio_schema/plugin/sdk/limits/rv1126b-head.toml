@@ -1,0 +1,40 @@
+# RV1126B rig heads.
+#
+# The single source of these numbers: the SDK checks plugins against them,
+# and a device of this class runs them and reports [limits] as
+# PluginState.limits. Starting values, to be measured on the board
+# (docs/plugin/limits.md).
+name = "rv1126b-head"
+description = "RV1126B head"
+
+# PluginLimits, as the device reports it.
+[limits]
+abi_versions = [0]
+features = []
+max_package_bytes = 2097152
+max_memory_kb = 16384
+max_storage_kb = 65536
+# Measured: the recording_uploader example at a 39 MiB/s link settles at
+# ~61 % of a core over https (MD5 and TLS run in the runtime, and count);
+# 25 % and 50 % held it below the link. The head has four cores.
+cpu_budget_percent = 75
+cpu_window_ms = 10000
+max_http_in_flight = 8
+max_config_bytes = 8192
+max_output_topics = 32
+max_sound_bytes = 262144
+
+# The host core's own limits (visio_schema/plugin/host.hpp Limits).
+[runtime]
+stack_kb = 128
+instructions_per_call = 50000000   # about 200 ms at the speed below
+max_digests_in_flight = 4
+max_timers = 64
+max_open_files = 32
+queue_bytes = 1048576
+log_lines_per_second = 50
+
+# The fast interpreter's speed on this board, so the host can turn exact
+# instruction counts into a CPU estimate. PROVISIONAL until measured.
+[measured]
+instructions_per_ms = 250000
