@@ -4,6 +4,7 @@
 #include <pb_encode.h>
 
 #include "visio_schema/wire/codec/crc16.hpp"
+#include "internal.hpp"
 
 namespace visio_schema::wire {
 
@@ -48,19 +49,26 @@ const char* FrameStatusName(FrameStatus s) noexcept {
   return "unknown";
 }
 
-std::string EncodeFrame(const Message& msg) {
+namespace detail {
+
+std::size_t EncodeFrameHead(const Message& msg, std::uint8_t* out) noexcept {
   visio_schema_v1_wire_Header header = ToHeader(msg);
   // The Header is bounded by the generated max size, which is far under the u8
-  // HEADER_LEN cap — so this stack buffer always fits and pb_encode can't fail.
-  pb_byte_t hbuf[visio_schema_v1_wire_Header_size];
-  pb_ostream_t os = pb_ostream_from_buffer(hbuf, sizeof(hbuf));
+  // HEADER_LEN cap — so the buffer always fits and pb_encode can't fail.
+  pb_ostream_t os = pb_ostream_from_buffer(out + 1, kFrameHeadMax - 1);
   pb_encode(&os, visio_schema_v1_wire_Header_fields, &header);
-  const std::size_t header_len = os.bytes_written;
+  out[0] = static_cast<std::uint8_t>(os.bytes_written);  // HEADER_LEN (u8)
+  return 1 + os.bytes_written;
+}
 
+}  // namespace detail
+
+std::string EncodeFrame(const Message& msg) {
+  std::uint8_t head[detail::kFrameHeadMax];
+  const std::size_t head_len = detail::EncodeFrameHead(msg, head);
   std::string out;
-  out.reserve(1 + header_len + msg.payload.size() + 2);
-  out.push_back(static_cast<char>(header_len));  // HEADER_LEN (u8)
-  out.append(reinterpret_cast<const char*>(hbuf), header_len);
+  out.reserve(head_len + msg.payload.size() + 2);
+  out.append(reinterpret_cast<const char*>(head), head_len);
   out.append(msg.payload);
   const std::uint16_t crc = Crc16(out.data(), out.size());
   PackU16LE(&out, crc);

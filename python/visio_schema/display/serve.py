@@ -68,6 +68,7 @@ from visio_schema.wire.control import DEVICE_INFO as _DEVICE_INFO
 from . import FoxgloveSink, VideoDecodeSink, dial_tcp, run_bridge
 from .discovery import DEFAULT_BUS_PORT, MCAP, USB, DiscoveryService
 from .recording_key import KeyChangeError, command_for, seal_key_change
+from .relay_registry import RelayRegistry
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -310,7 +311,10 @@ class BridgeManager:
 
     def __init__(self, *, ws_port: int = 8765, viewer: str = "both",
                  baud: int = 921600, bitrate: bool = True,
-                 bitrate_window: float = 2.0) -> None:
+                 bitrate_window: float = 2.0, derive_scene: bool = False,
+                 tactile_range: tuple[float, float] | None = None) -> None:
+        self._derive_scene = derive_scene
+        self._tactile_range = tactile_range
         self._viewer = viewer
         self._baud = baud
         self._bitrate = bitrate
@@ -359,11 +363,13 @@ class BridgeManager:
         while holding it would deadlock). The idle source rechecks its stop event
         every 0.2 s, so a bounded join suffices once any blocking open has completed."""
         with self._lock:
-            thread, stop = self._thread, self._stop
+            thread, stop, video = self._thread, self._stop, self._video_sink
             self._thread = None
             self._stop = None
         if stop is not None:
             stop.set()
+        if video is not None:
+            video.cancel()
         if thread is not None and thread.is_alive():
             thread.join(timeout=1.5)
         self._fail_pending("device disconnected")   # the connection they'd answer on is gone
@@ -468,16 +474,26 @@ class BridgeManager:
         with self._lock:
             self._video_sink = fox if decode else None
         try:
-            source = ChannelRegistry().resolved(raw_frames())
+            # A TCP relay stays up while its devices/attachments get fresh IDs.
+            registry = ChannelRegistry() if dto["transport"] in (USB, MCAP) else RelayRegistry()
+            source = registry.resolved(raw_frames())
             run_bridge(source, [fox, self._status, self._cmd_sink], derive_tf=True,
-                       derive_bitrate=self._bitrate,
-                       bitrate_window=self._bitrate_window, close_sinks=False)
+                       derive_bitrate=self._bitrate, derive_scene=self._derive_scene,
+                       bitrate_window=self._bitrate_window,
+                       tactile_range=self._tactile_range, close_sinks=False)
+            if dto["transport"] == MCAP and not stop.is_set() and fox is not self._sink:
+                fox.close(drain=True)
             # run_bridge returned without being stopped → the source ended on its own
             # (a finished replay, or a live link that closed). Report "ended", not a
             # stale "streaming". A supersede/disconnect sets stop, so guard on it.
             with self._lock:
                 if self._stop is stop and not stop.is_set():
                     self._ended = True
+                    if dto["transport"] != MCAP and self._status.snapshot()[0] == 0:
+                        self._error = (
+                            "Device closed the connection before any stream messages arrived. "
+                            "Another viewer may already be connected; disconnect it and retry."
+                        )
         except Exception as exc:
             traceback.print_exc(file=sys.stderr)
             with self._lock:
@@ -1102,13 +1118,16 @@ def _free_port(host: str) -> int:
 
 def run_serve(*, serve_port: int = 0, ws_port: int = 0, viewer: str = "both",
               baud: int = 921600, bitrate: bool = True, bitrate_window: float = 2.0,
-              host: str = "127.0.0.1", open_browser: bool = True) -> None:
+              host: str = "127.0.0.1", open_browser: bool = True,
+              derive_scene: bool = False,
+              tactile_range: tuple[float, float] | None = None) -> None:
     """Run the launcher web app (blocks until Ctrl-C / SIGTERM). Both ports default to 0
     (auto): the web UI takes a free port and the Foxglove WS server (ws_port=0) lets foxglove
     pick one. A caller can still pin either by passing an explicit port."""
     serve_port = serve_port or _free_port(host)
     bridge = BridgeManager(ws_port=ws_port, viewer=viewer, baud=baud,
-                           bitrate=bitrate, bitrate_window=bitrate_window)
+                           bitrate=bitrate, bitrate_window=bitrate_window,
+                           derive_scene=derive_scene, tactile_range=tactile_range)
     discovery = DiscoveryService()
     app = _build_app(bridge, discovery)
 

@@ -307,18 +307,15 @@ ISP control work must not consume its arming acknowledgment budget. FSIN
 recovery and lifecycle operations share one hardware-action lock.
 
 For a scheduled recording wake, prepare the writer before its demand releases
-the cameras. Bind its start to frame zero of the upcoming head grid generation.
-When arming the future edge, the head advertises that generation and its planned
-first shared capture phase, allowing wrists to select the same IDR before their
-first encoder input. The first measured reference capture replaces the planned
-phase without advancing frame zero. Individual follower cameras may select
-their actual frame-zero encoder inputs before the other local cameras dequeue.
-A planned grid does not establish launch
-readiness: all required measured captures and the complete independently
-decodable IDR group must pass before acknowledging or announcing recording.
-An already awake rig continues to use its next regular IDR slot.
-A recorder joining a wake already in ARM also selects a future regular slot:
-another consumer may have released frame zero before that writer was prepared.
+the cameras. The head advertises the upcoming grid and its planned capture
+phase when arming the future edge. The first measured reference capture
+replaces the planned phase without advancing frame zero. A camera that loses
+an initial frame can qualify on a later measured frame if every required
+camera has a sample in the same grid slot within the capture-time tolerance.
+Capture timestamps must fall within the active launch window.
+Bind the writer to the first regular IDR after frame zero. Acknowledge
+recording after capture verification and receipt of the complete independently
+decodable IDR group. An already awake rig uses its next regular IDR slot.
 The first group's transport arrivals use the recording-start deadline, not the
 short steady-state rotation arrival window. Capture-time tolerance, common
 SyncPoint identity, selected membership and staging-memory bounds still apply.

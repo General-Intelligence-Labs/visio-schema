@@ -710,17 +710,40 @@ TEST(McapWriterEndpoint, ContinuationOpenFailureCanStopWithExpiredCandidate) {
   RemoveParts("endpoint_rotation_failed");
 }
 
-TEST(McapWriterEndpoint, PendingStartExpiresWithoutAnyTraffic) {
-  const std::string stem="sync_endpoint_empty";RemoveParts(stem);
-  auto a=MakeChannel(16,"/a");a.schema_name="foxglove.CompressedVideo";
-  McapRotationPolicy policy;policy.video_ids={16};policy.start_wait=std::chrono::milliseconds(25);
-  McapWriterEndpoint endpoint(TempPath(stem+".mcap"),[&](std::uint32_t){return &a;},
-      1'000'000,0,WritePolicy::lossless(),{},true,0,0,{}, {}, {}, {},policy);
-  const auto started=std::chrono::steady_clock::now();endpoint.Start(nullptr,nullptr);
-  EXPECT_FALSE(endpoint.WaitForStart(std::chrono::milliseconds(500)));
-  EXPECT_LT(std::chrono::steady_clock::now()-started,std::chrono::milliseconds(400));
-  EXPECT_EQ(endpoint.start_status(),McapWriter::StartStatus::TimedOut);
-  endpoint.Stop();EXPECT_EQ(PartCount(stem),0);RemoveParts(stem);
+TEST(McapWriterEndpoint, PendingStartExpiresWithoutVideo) {
+  const std::string stem = "sync_endpoint_empty";
+  for (const bool samples : {false, true}) {
+    RemoveParts(stem);
+    auto video = MakeChannel(16, "/video");
+    video.schema_name = "foxglove.CompressedVideo";
+    const auto imu = MakeChannel(17, "/imu");
+    McapRotationPolicy policy;
+    policy.video_ids = {16};
+    policy.start_wait = std::chrono::milliseconds(25);
+    McapWriterEndpoint endpoint(
+        TempPath(stem + ".mcap"),
+        [&](std::uint32_t id) { return id == 16 ? &video : &imu; },
+        1'000'000, 0, WritePolicy::lossless(), {}, true, 0, 0,
+        {}, {}, {}, {}, policy);
+    endpoint.PrepareStart();
+    endpoint.ArmStart({42, 7, 60},
+                      std::chrono::milliseconds(samples ? 1000 : 25));
+    if (samples) endpoint.Send(Data(17, "sensor-before-video"));
+    const auto started = std::chrono::steady_clock::now();
+    endpoint.ActivatePrepared();
+    for (unsigned i = 0; samples && i < 500 &&
+         !endpoint.stats().rotation.max_staged_bytes; ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    EXPECT_EQ(endpoint.stats().rotation.max_staged_bytes > 0, samples)
+        << "sensor-only staging was not established before the idle wait";
+    EXPECT_FALSE(endpoint.WaitForStart(std::chrono::milliseconds(2000)));
+    EXPECT_LT(std::chrono::steady_clock::now() - started,
+              std::chrono::milliseconds(1800));
+    EXPECT_EQ(endpoint.start_status(), McapWriter::StartStatus::TimedOut);
+    endpoint.Stop();
+    EXPECT_EQ(PartCount(stem), 0);
+    RemoveParts(stem);
+  }
 }
 TEST(McapWriterEndpoint, FirstGroupUsesStartDeadlineRatherThanRotationArrivalWindow) {
   const std::string stem="endpoint_first_group_arrival";RemoveParts(stem);

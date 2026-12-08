@@ -305,6 +305,23 @@ def test_ui_snapshot_leaves_plain_wifi_row_in_place() -> None:
     assert sorted(x["transport"] for x in ui) == ["sta", "usb"]
 
 
+@pytest.mark.parametrize(("host", "source"), [
+    ("10.3.0.106", "10.3.0.137"),
+    ("10.3.0.2", "10.3.0.137"),
+    ("10.3.0.106", "10.3.0.1"),
+])
+def test_office_wifi_is_not_presented_or_resolved_as_usb(monkeypatch, host, source) -> None:
+    d = _disc()
+    svc = d.DiscoveryService()
+    usb, wifi = _usb_dto(d), _ncm_dto(d, host=host)
+    _seed(svc, usb, wifi)
+    monkeypatch.setattr(d, "_local_source_ip", lambda host: source)
+
+    assert svc.ui_snapshot() == [usb, wifi]
+    assert svc.resolve(usb["id"]) == usb
+    assert svc.resolve(wifi["id"]) == wifi
+
+
 def test_ui_snapshot_passthrough_when_no_tether() -> None:
     d = _disc()
     svc = d.DiscoveryService()
@@ -1682,6 +1699,40 @@ def test_replay_eof_reaches_ended_state(monkeypatch) -> None:
         st = mgr.status()
         assert st["state"] == "ended"      # not stuck on "streaming"; no crash in the reader
         assert st["messages"] >= 1
+    finally:
+        mgr.shutdown()
+
+
+@pytest.mark.parametrize("transport", ["usb", "sta", "ap"])
+def test_live_connection_closed_without_messages_reports_error(monkeypatch, transport) -> None:
+    s = _install_bridge(monkeypatch, lambda dto: _FakeEndpoint(eof=True))
+    mgr = s.BridgeManager(ws_port=0, viewer="desktop")
+    try:
+        mgr.connect({"id": "x", "label": "L", "transport": transport})
+        deadline = time.time() + 2
+        while mgr.status()["state"] == "connecting" and time.time() < deadline:
+            time.sleep(0.01)
+        st = mgr.status()
+        assert st["state"] == "error"
+        assert st["messages"] == 0
+        assert "closed the connection" in st["error"]
+        assert "Another viewer may already be connected" in st["error"]
+    finally:
+        mgr.shutdown()
+
+
+def test_empty_replay_is_a_normal_end_of_stream(monkeypatch) -> None:
+    s = _install_bridge(monkeypatch, lambda dto: _FakeEndpoint(eof=True))
+    mgr = s.BridgeManager(ws_port=0, viewer="desktop")
+    try:
+        mgr.connect({"id": "mcap:empty", "label": "empty", "transport": "mcap"})
+        deadline = time.time() + 2
+        while mgr.status()["state"] == "connecting" and time.time() < deadline:
+            time.sleep(0.01)
+        st = mgr.status()
+        assert st["state"] == "ended"
+        assert st["messages"] == 0
+        assert st["error"] is None
     finally:
         mgr.shutdown()
 

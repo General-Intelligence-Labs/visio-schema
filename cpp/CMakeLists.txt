@@ -68,6 +68,7 @@ add_library(visio_schema STATIC
   src/mcap/writer/record.cc
   src/mcap/writer/continuation.cc
   src/mcap/writer_endpoint.cc
+  src/mcap/writer_endpoint_start.cc
   src/mcap/payload_arena.cc
   src/mcap/span_readback.cc
   src/mcap/part_readback_file.cc
@@ -76,6 +77,7 @@ add_library(visio_schema STATIC
   src/transport/framing.cc
   src/transport/framed_outbox.cc
   src/transport/framed_fd.cc
+  src/transport/framed_fd_outbound.cc
   src/transport/serial.cc
   src/transport/tcp.cc
 )
@@ -147,10 +149,14 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT CMAKE_CROSSCOMPILI
     tests/test_mcap_readback.cc
     tests/test_mcap_readback_faults.cc
     tests/test_io.cc
+    tests/test_io_work.cc
     tests/test_wake_fd.cc
     tests/test_message_inbox.cc
     tests/test_framed_outbox.cc
+    tests/test_reliable_generation.cc
+    tests/test_drop_evidence.cc
     tests/test_frame_once.cc
+    tests/test_framed_fast_path.cc
     tests/test_topic_match.cc
     tests/test_log.cc
     tests/test_golden_vectors.cc
@@ -161,11 +167,13 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT CMAKE_CROSSCOMPILI
     tests/test_image.cc
     tests/test_calibration_nanopb.cc
     tests/test_control_nanopb.cc
+    tests/test_camera_sensor.cc
     tests/test_sensor_nanopb.cc
     tests/test_service_thread.cc
     tests/test_monotonic_cv.cc
     tests/test_tcp_io.cc
     tests/test_backpressure.cc
+    tests/test_frame_priority.cc
     tests/test_serial_watchdog.cc
     tests/test_endpoint_reconnect.cc
   )
@@ -174,7 +182,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT CMAKE_CROSSCOMPILI
   target_include_directories(visio_schema_tests PRIVATE "${MCAP_INCLUDE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/mcap")
   target_link_libraries(visio_schema_tests
-    PRIVATE visio_schema GTest::gtest GTest::gtest_main)
+    PRIVATE visio_schema GTest::gtest GTest::gtest_main ${CMAKE_DL_LIBS})
   # Path to the committed cross-language byte fixtures (shared with the Python
   # golden-vector test) so the test loads them at runtime.
   target_compile_definitions(visio_schema_tests PRIVATE
@@ -189,17 +197,23 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT CMAKE_CROSSCOMPILI
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(visio_schema_mcap_io_tests
       tests/test_mcap_io_contract.cc tests/mcap_io_fault.cc)
+    target_include_directories(visio_schema_mcap_io_tests PRIVATE
+      "${MCAP_INCLUDE_DIR}")
+    target_link_options(visio_schema_mcap_io_tests PRIVATE
+      -Wl,--wrap=_Znwm -Wl,--wrap=_ZdlPv -Wl,--wrap=_ZdlPvm)
     target_link_libraries(visio_schema_mcap_io_tests PRIVATE
       visio_schema GTest::gtest_main ${CMAKE_DL_LIBS})
     gtest_discover_tests(visio_schema_mcap_io_tests PROPERTIES TIMEOUT 30)
 
     # Keep the actual arena syscall wrapper out of all other test targets.
     add_executable(visio_schema_mcap_arena_boundary_tests
-      tests/test_mcap_arena_boundary.cc tests/mcap_arena_boundary.cc)
+      tests/test_mcap_arena_boundary.cc tests/mcap_arena_boundary.cc
+      tests/test_mcap_memory.cc tests/test_prepared_writer.cc
+      tests/test_write_work.cc)
     target_include_directories(visio_schema_mcap_arena_boundary_tests PRIVATE
       "${MCAP_INCLUDE_DIR}")
     target_link_libraries(visio_schema_mcap_arena_boundary_tests PRIVATE
-      visio_schema GTest::gtest_main pthread)
+      visio_schema GTest::gtest_main pthread ${CMAKE_DL_LIBS})
     target_link_options(visio_schema_mcap_arena_boundary_tests PRIVATE
       -Wl,--wrap=madvise -Wl,--wrap=pthread_cond_wait)
     gtest_discover_tests(visio_schema_mcap_arena_boundary_tests

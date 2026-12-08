@@ -1,6 +1,5 @@
 #include "visio_schema/mcap/writer_endpoint.hpp"
 
-#include <system_error>
 #include <algorithm>
 #include <chrono>
 #include <utility>
@@ -64,76 +63,6 @@ McapWriterEndpoint::McapWriterEndpoint(
     writer_->SetMetadata("visio.capture", std::move(metadata));
 }
 
-McapWriterEndpoint::~McapWriterEndpoint() { Stop(); }
-
-void McapWriterEndpoint::Start(InboundFn /*on_inbound*/,
-                               ClosedFn /*on_closed*/) {
-  std::lock_guard<std::mutex> serial(stop_mu_);
-  std::lock_guard<std::mutex> lk(mu_);
-  if (!stop_ && !thread_.joinable())
-    thread_ = std::thread([this] { WriterLoop(); });
-}
-
-void McapWriterEndpoint::Stop() { StopFor(std::chrono::milliseconds::max()); }
-
-bool McapWriterEndpoint::finalized() const {
-  std::lock_guard<std::mutex> lk(mu_);
-  return finalized_;
-}
-
-bool McapWriterEndpoint::StopFor(std::chrono::milliseconds timeout) {
-  std::unique_lock<std::mutex> serial(stop_mu_);
-  std::unique_lock<std::mutex> lk(mu_);
-  stop_ = true;
-  start_cv_.notify_all();
-  cv_.notify_all();
-  // A prepared writer can be abandoned before Start(). Its close still belongs
-  // to the same I/O owner and must obey the caller's completion budget.
-  if (!finalized_ && !finalizing_inline_ && !thread_.joinable()) {
-    try {
-      thread_ = std::thread([this] { WriterLoop(); });
-    } catch (const std::system_error&) {
-      NoteFailure("unable to start finalization worker");
-      if (timeout != std::chrono::milliseconds::max()) return false;
-      // Destructor/indefinite stop must not create another failing thread or
-      // throw through noexcept. No I/O owner exists in this branch.
-      finalizing_inline_ = true;
-      NoteDrop(queue_.size());
-      serial.unlock();
-      while (!queue_.empty()) {
-        const auto bytes = queue_.front().size;
-        ReleaseFront(queue_, lk);
-        queue_bytes_ -= bytes;
-      }
-      lk.unlock();
-      Finalize();
-      return true;
-    }
-  }
-  serial.unlock();
-  if (timeout == std::chrono::milliseconds::max())
-    stopped_cv_.wait(lk, [this] { return finalized_; });
-  else if (!stopped_cv_.wait_for(lk, timeout, [this] { return finalized_; }))
-    return false;
-  lk.unlock();
-  serial.lock();
-  if (thread_.joinable()) thread_.join();
-  return true;
-}
-
-void McapWriterEndpoint::Finalize() noexcept {
-  try {
-    writer_->Close();
-  } catch (...) {
-    NoteFailure("finalize failed");
-  }
-  {
-    std::lock_guard<std::mutex> lk(mu_);
-    finalized_ = true;
-  }
-  stopped_cv_.notify_all();
-}
-
 bool McapWriterEndpoint::CrossedLogThreshold(std::uint64_t prev,
                                              std::size_t n) {
   return prev == 0 || (prev + n) / 1000 != prev / 1000;
@@ -172,6 +101,11 @@ void McapWriterEndpoint::NoteUnmapped(std::uint32_t) {
 }
 
 void McapWriterEndpoint::Send(const Message& msg) {
+  (void)Enqueue(msg);
+}
+
+transport::Endpoint::SendResult
+McapWriterEndpoint::Enqueue(const Message& msg) {
   // Resolve on the caller (bus dispatch) thread; snapshot the Channel once per
   // id so the writer thread is independent of the live registry.
   std::shared_ptr<const Channel> ch;
@@ -186,7 +120,7 @@ void McapWriterEndpoint::Send(const Message& msg) {
       // raise the missing-topic warning on every recording and mask a real
       // one. The registry alone decides which control ids are recorded.
       if (!IsControlStream(msg.stream_id)) NoteUnmapped(msg.stream_id);
-      return;  // drop-until-mapped
+      return SendResult::Unsupported;  // drop-until-mapped
     }
     if (resolved->schema_name == visio_schema::kCompressedVideoSchema) {
       const auto original = selected_video_topics_.find(resolved->topic);
@@ -201,7 +135,7 @@ void McapWriterEndpoint::Send(const Message& msg) {
   if (freeze_video_membership_ &&
       ch->schema_name == visio_schema::kCompressedVideoSchema &&
       !selected_video_ids_.count(ch->id))
-    return;
+    return SendResult::Unsupported;
 
   const std::size_t len = msg.payload.size();
   bool was_empty = false;
@@ -212,12 +146,12 @@ void McapWriterEndpoint::Send(const Message& msg) {
         return stop_ || !reclaim_in_flight_ || arena_.CanPut(len);
       });
     }
-    if (stop_) return;
+    if (stop_) return SendResult::Closed;
     const std::size_t before = queue_.size();
     if (!transport::ApplyDropBound(policy_, queue_, queue_bytes_, len,
                                    [](const Entry& e) { return e.size; })) {
       NoteDrop(1);
-      return;
+      return SendResult::Backpressure;
     }
     const auto evicted = before - queue_.size();
     // Notify before allocation can throw. A bypassing oversized Send may
@@ -233,6 +167,9 @@ void McapWriterEndpoint::Send(const Message& msg) {
     }
     queue_.push_back(std::move(e));
     queue_bytes_ += len;
+    peak_held_payload_bytes_ = std::max(
+        peak_held_payload_bytes_,
+        static_cast<std::uint64_t>(queue_bytes_) + batch_payload_bytes_);
     // The QUEUE's high-water mark, deliberately not queue+in-flight: this stat
     // is the queue's relationship to the policy bound (the firmware prints it
     // beside the drop count), and folding in a batch the writer thread happens
@@ -249,12 +186,17 @@ void McapWriterEndpoint::Send(const Message& msg) {
   // never blocked. Per-message notify_one was ~590 futex signals/s while
   // recording, for a writer that wakes a handful of times a second.
   if (was_empty) cv_.notify_one();
+  return SendResult::Accepted;
 }
 
 void McapWriterEndpoint::WriterLoop() {
   // Without a name this thread inherits its creator's comm (on-device that is
   // the command worker's), which mis-attributes all recording CPU in top -H.
   transport::EnterServiceThread("mcap_wr", 0);
+  {
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_.wait(lk, [this] { return stop_ || !deferred_start_; });
+  }
   for (;;) {
     {
       std::unique_lock<std::mutex> lk(mu_);
@@ -267,12 +209,14 @@ void McapWriterEndpoint::WriterLoop() {
       else
         cv_.wait(lk, ready);
       batch_.swap(queue_);
+      batch_payload_bytes_ = queue_bytes_;
       // The bytes just taken are exactly what the queue was holding; they stay
       // counted (as in-flight) until each one is written and freed, so
       // pending_bytes() never pretends the endpoint got lighter at the swap.
       inflight_bytes_.store(queue_bytes_, std::memory_order_relaxed);
       queue_bytes_ = 0;
-      if (batch_.empty() && stop_) break;
+      if (batch_.empty() && stop_)
+        break;
     }
     // This is the thread's ENTRY function: an exception leaving it calls
     // std::terminate and takes the whole process down. McapWriter throws when
@@ -338,7 +282,7 @@ void McapWriterEndpoint::NoteFailure(const char* what) noexcept {
 // all of them to a trailing clear() made the queue's byte bound effectively
 // DOUBLE, since Send() may refill the queue to the full bound while the batch
 // just swapped out is still resident.
-void McapWriterEndpoint::DrainBatch(std::deque<Entry>& batch) {
+void McapWriterEndpoint::DrainBatch(std::deque<Entry> &batch) {
   while (!batch.empty()) {
     // A recording that has ended writes nothing more: the rest are shed,
     // counted, and freed by the caller.
@@ -375,16 +319,23 @@ void McapWriterEndpoint::DrainBatch(std::deque<Entry>& batch) {
 
 void McapWriterEndpoint::ReleaseFront(std::deque<Entry>& entries,
                                       std::unique_lock<std::mutex>& lock) {
+  const auto bytes = entries.front().size;
+  const bool queued = &entries == &queue_;
   auto* record = std::get_if<PayloadArena::Record>(&entries.front().payload);
   auto reclaim = record ? record->Release() : std::nullopt;
   entries.pop_front();
+  if (!queued)
+    batch_payload_bytes_ -= bytes;
   if (!reclaim) return;
+  release_payload_bytes_ = bytes;
+  release_from_queue_ = queued;
   reclaim_in_flight_ = true;
   lock.unlock();
   const int error = reclaim->Run();
   lock.lock();
   arena_.CompleteReclaim(std::move(*reclaim), error);
   reclaim_in_flight_ = false;
+  release_payload_bytes_ = 0;
   cv_.notify_all();
 }
 
@@ -446,16 +397,23 @@ McapWriterStats McapWriterEndpoint::stats() const {
   return s;
 }
 
-}  // namespace visio_schema::mcap
-
-namespace visio_schema::mcap {
-bool McapWriterEndpoint::WaitForStart(std::chrono::milliseconds timeout) {
-  std::unique_lock<std::mutex> lock(mu_);
-  start_cv_.wait_for(lock, timeout, [this] {
-    return stop_ || write_failed() ||
-           writer_->start_status() != McapWriter::StartStatus::Waiting;
-  });
-  return !stop_ && !write_failed() &&
-         writer_->start_status() == McapWriter::StartStatus::Ready;
+std::optional<McapMemoryStats> McapWriterEndpoint::memory_stats() const {
+  std::unique_lock<std::mutex> lock(mu_, std::try_to_lock);
+  if (!lock.owns_lock())
+    return std::nullopt;
+  const auto released =
+      reclaim_in_flight_ && release_from_queue_ ? release_payload_bytes_ : 0;
+  return McapMemoryStats{SteadyNs(),
+                         queue_bytes_ - released,
+                         batch_payload_bytes_,
+                         release_payload_bytes_,
+                         peak_held_payload_bytes_,
+                         reclaim_in_flight_,
+                         arena_.memory(),
+                         stat_arena_fallbacks_.load(std::memory_order_relaxed),
+                         queue_.size(),
+                         batch_.size(),
+                         sizeof(Entry)};
 }
+
 }  // namespace visio_schema::mcap

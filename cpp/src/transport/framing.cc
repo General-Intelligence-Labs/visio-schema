@@ -1,12 +1,15 @@
 #include "visio_schema/transport/framing.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <string>
 #include <string_view>
 
 #include "visio_schema/log.hpp"
 #include "visio_schema/wire/codec/cobs.hpp"
 #include "visio_schema/wire/codec/frame.hpp"
+#include "../codec/cobs_writer.hpp"
+#include "../codec/internal.hpp"
 
 namespace visio_schema::transport {
 
@@ -53,11 +56,35 @@ std::vector<Message> ExtractFrames(std::vector<std::uint8_t>& rx_buf) {
   return out;
 }
 
+// One pass over the payload instead of five: the old path copied header and
+// payload into a frame string, CRC'd it a byte at a time, value-initialised a
+// vector, COBS'd it a byte at a time, then reallocated it to append the
+// delimiter. The payload is CRC'd and COBS'd a chunk at a time, so the second
+// read of each chunk comes from L1.
 std::vector<std::uint8_t> EncodeFramed(const Message& msg) {
-  const std::string frame = visio_schema::wire::EncodeFrame(msg);
-  auto encoded = visio_schema::wire::CobsEncode(std::string_view{frame});
-  encoded.push_back(0);
-  return encoded;
+  namespace wd = visio_schema::wire::detail;
+  std::uint8_t head[wd::kFrameHeadMax];
+  const std::size_t head_len = wd::EncodeFrameHead(msg, head);
+  const std::string& payload = msg.payload.str();
+  const auto* body = reinterpret_cast<const std::uint8_t*>(payload.data());
+  const std::size_t raw = head_len + payload.size() + 2;
+  std::vector<std::uint8_t> out;
+  out.reserve(raw + raw / 254 + 2);  // code bytes + delimiter
+  wd::CobsWriter cobs(out);
+  std::uint16_t crc = wd::Crc16Update(0xFFFF, head, head_len);
+  cobs.Put(head, head_len);
+  constexpr std::size_t kChunk = 4096;
+  for (std::size_t off = 0; off < payload.size(); off += kChunk) {
+    const std::size_t n = std::min(kChunk, payload.size() - off);
+    crc = wd::Crc16Update(crc, body + off, n);
+    cobs.Put(body + off, n);
+  }
+  const std::uint8_t tail[2] = {static_cast<std::uint8_t>(crc & 0xFF),
+                                static_cast<std::uint8_t>(crc >> 8)};
+  cobs.Put(tail, sizeof(tail));
+  cobs.Finish();
+  out.push_back(0);
+  return out;
 }
 
 }  // namespace visio_schema::transport

@@ -4,6 +4,10 @@
 // fd (the endpoint owns + closes its own) to simulate a hangup.
 #include <gtest/gtest.h>
 
+#include <fcntl.h>
+#include <stdlib.h>
+#include <termios.h>
+
 #include <chrono>
 #include <atomic>
 #include <cerrno>
@@ -22,6 +26,7 @@ using visio_schema::transport::CloseFd;
 using visio_schema::transport::MakeFdPair;
 using visio_schema::transport::SerialEndpoint;
 using visio_schema::transport::test::InboundCollector;
+using visio_schema::transport::test::TickBypassSerial;
 using visio_schema::wire::Message;
 
 TEST(Io, SerialRoundTripsAFrame) {
@@ -94,27 +99,60 @@ TEST(Io, TimedSendStampsAtIoAndReceiveBeforeDispatch) {
   tx.Stop();rx.Stop();
 }
 
-TEST(Io, TimedZeroByteRetriesRefreshTheStampAfterBackpressure) {
-  auto [a,b]=MakeFdPair();
-  int size=4096;ASSERT_EQ(setsockopt(a,SOL_SOCKET,SO_SNDBUF,&size,sizeof(size)),0);
-  std::string filler(4096,'x');std::size_t filled=0;
-  for(;;){const auto n=send(a,filler.data(),filler.size(),MSG_DONTWAIT);
-    if(n<0){ASSERT_TRUE(errno==EAGAIN||errno==EWOULDBLOCK);break;}filled+=n;}
-  std::atomic<unsigned> finalized{0};std::atomic<std::int64_t> sent{0};
-  SerialEndpoint tx(a);Message m;m.stream_id=16;m.payload="timed";
-  tx.SendTimed(m,[&](Message& frame,std::int64_t stamp){++finalized;visio_schema::SetTimestampNs(&frame.timestamp,stamp);},
-      [&](std::int64_t stamp){sent.store(stamp);});tx.Start(nullptr,nullptr);
-  for(int i=0;i<1000&&!finalized.load();++i)std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  ASSERT_GT(finalized.load(),0u);EXPECT_EQ(sent.load(),0);
-  const auto release=visio_schema::MonotonicNs();
-  while(filled){char bytes[4096];const auto n=read(b,bytes,std::min(filled,sizeof(bytes)));
-    if(n<0&&(errno==EAGAIN||errno==EWOULDBLOCK)){std::this_thread::sleep_for(std::chrono::milliseconds(1));continue;}
-    ASSERT_GT(n,0);filled-=n;}
-  SerialEndpoint rx(b);InboundCollector collector;rx.Start(collector.fn(),collector.on_closed());
-  ASSERT_GE(collector.wait_for(1),1u);const auto got=collector.messages()[0];
-  EXPECT_GE(visio_schema::TimestampNs(got.timestamp),release);
-  EXPECT_EQ(visio_schema::TimestampNs(got.timestamp),sent.load());EXPECT_GE(finalized.load(),2u);
-  tx.Stop();rx.Stop();
+TEST(Io, TimedZeroByteRetriesRefreshStamp) {
+  auto [a, b] = MakeFdPair();
+  std::atomic<unsigned> finalized{0};
+  std::atomic<std::int64_t> sent{0};
+  InboundCollector collector;
+  SerialEndpoint rx(b);
+  TickBypassSerial tx(a);
+  ASSERT_GE(a, 0);
+  ASSERT_GE(b, 0);
+  int size = 4096;
+  ASSERT_EQ(setsockopt(a, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)), 0);
+  std::string filler(4096, 'x');
+  std::size_t filled = 0;
+  for (;;) {
+    const auto n = send(a, filler.data(), filler.size(), MSG_DONTWAIT);
+    if (n < 0) {
+      ASSERT_TRUE(errno == EAGAIN || errno == EWOULDBLOCK);
+      break;
+    }
+    filled += n;
+  }
+  Message m;
+  m.stream_id = 16;
+  m.payload = "timed";
+  tx.SendTimed(m, [&](Message& frame, std::int64_t stamp) {
+    ++finalized;
+    visio_schema::SetTimestampNs(&frame.timestamp, stamp);
+  }, [&](std::int64_t stamp) { sent.store(stamp); });
+  auto paused = tx.entered.get_future();
+  tx.Start(nullptr, nullptr);
+  ASSERT_EQ(paused.wait_for(std::chrono::seconds(1)),
+            std::future_status::ready);
+  ASSERT_GT(finalized.load(), 0u);
+  ASSERT_EQ(sent.load(), 0);
+  const auto release = visio_schema::MonotonicNs();
+  while (filled) {
+    char bytes[4096];
+    const auto n = read(b, bytes, std::min(filled, sizeof(bytes)));
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      continue;
+    }
+    ASSERT_GT(n, 0);
+    filled -= n;
+  }
+  rx.Start(collector.fn(), collector.on_closed());
+  tx.Resume();
+  ASSERT_GE(collector.wait_for(1), 1u);
+  const auto got = collector.messages()[0];
+  EXPECT_GE(visio_schema::TimestampNs(got.timestamp), release);
+  EXPECT_EQ(visio_schema::TimestampNs(got.timestamp), sent.load());
+  EXPECT_GE(finalized.load(), 2u);
+  tx.Stop();
+  rx.Stop();
 }
 
 TEST(Io, TimedPartialFrameKeepsItsFirstStampAndCannotInterleave) {
@@ -149,4 +187,59 @@ TEST(Io, TimedPartialWritesCountAsProgressRatherThanAStalledLink) {
   }
   EXPECT_GE(read_bytes,200000u);EXPECT_FALSE(stalled);
   tx.Stop();CloseFd(b);
+}
+
+TEST(Io, SerialOpenSetsLocal) {
+  using namespace visio_schema::transport;
+  const int master = ::posix_openpt(O_RDWR | O_NOCTTY);
+  ASSERT_GE(master, 0);
+  FramedFdEndpoint master_owner(master);
+  ASSERT_EQ(::grantpt(master), 0);
+  ASSERT_EQ(::unlockpt(master), 0);
+  const char* path = ::ptsname(master);
+  ASSERT_NE(path, nullptr);
+  const int slave = ::open(path, O_RDWR | O_NOCTTY);
+  ASSERT_GE(slave, 0);
+  FramedFdEndpoint slave_owner(slave);
+
+  termios expected{};
+  ASSERT_EQ(::tcgetattr(slave, &expected), 0);
+  ::cfmakeraw(&expected);
+  expected.c_cflag &= ~CLOCAL;
+  expected.c_cflag |= HUPCL;
+#ifdef CRTSCTS
+  expected.c_cflag |= CRTSCTS;
+#endif
+  ASSERT_EQ(::cfsetispeed(&expected, B38400), 0);
+  ASSERT_EQ(::cfsetospeed(&expected, B38400), 0);
+  ASSERT_EQ(::tcsetattr(slave, TCSANOW, &expected), 0);
+  ASSERT_EQ(::tcgetattr(slave, &expected), 0);
+  SetRawMode(slave);
+  termios raw{};
+  ASSERT_EQ(::tcgetattr(slave, &raw), 0);
+  EXPECT_EQ(raw.c_cflag, expected.c_cflag);
+  ASSERT_EQ(raw.c_cflag & CLOCAL, 0u);
+
+  const int opened = OpenSerialFd(path);
+  ASSERT_GE(opened, 0);
+  const int flags = ::fcntl(opened, F_GETFL, 0);
+  FramedFdEndpoint opened_owner(opened);
+  ASSERT_GE(flags, 0);
+  EXPECT_NE(flags & O_NONBLOCK, 0);
+  termios actual{};
+  ASSERT_EQ(::tcgetattr(opened, &actual), 0);
+  EXPECT_NE(actual.c_cflag & CLOCAL, 0u);
+  EXPECT_EQ(actual.c_cflag, expected.c_cflag | CLOCAL);
+  EXPECT_EQ(actual.c_iflag, expected.c_iflag);
+  EXPECT_EQ(actual.c_oflag, expected.c_oflag);
+  EXPECT_EQ(actual.c_lflag, expected.c_lflag);
+  EXPECT_EQ(actual.c_cc[VMIN], 1);
+  EXPECT_EQ(actual.c_cc[VTIME], 0);
+  EXPECT_EQ(::cfgetispeed(&actual), B38400);
+  EXPECT_EQ(::cfgetospeed(&actual), B38400);
+
+  // Ignoring carrier must still report a real peer close.
+  master_owner.Stop();
+  std::uint8_t bytes[16];
+  EXPECT_EQ(ReadSome(opened, bytes, sizeof(bytes)), -1);
 }

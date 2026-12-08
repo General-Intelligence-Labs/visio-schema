@@ -43,6 +43,69 @@ visio-display --serial /dev/ttyACM0 --foxglove
 visio-display --serial /dev/ttyACM0 --out run.mcap
 ```
 
+### Scalar tactile scenes
+
+`--scene` adds a colored-point `foxglove.SceneUpdate` on each tactile topic's
+`.../scene` (and the existing Quest hand-skeleton scenes). Each taxel is a fixed-size
+sphere with no numeric/text annotation; only its color changes with the reading.
+This is a qualitative view, not a quantitative measurement tool. It is opt-in, including
+in the device-picker launcher. Import `glove_layout.json` from the installed
+`visio_schema/display/` directory into Foxglove, or select the `.../scene` topics
+in a 3D panel.
+
+```bash
+visio-display --serial /dev/ttyACM0 --foxglove --scene
+visio-display --serve --scene --tactile-range 0 2000
+```
+
+The standard deriver reads the sole scalar field declared by each layout group,
+using `Point.index + field.offset` and the declared numeric type (little-endian).
+All eight `PackedElementField.NumericType` integer/float types are supported;
+multiple fields per group are rejected rather than guessing a force axis.
+LOGICAL layouts retain their hand-shaped placement on the conventional z=0 plane;
+APPROXIMATE/MEASURED x/y/z coordinates are used as supplied, without mirroring or
+inferring a new hand shape. Non-planar layouts keep their depth; readings never
+move points or change their size. Marker diameter is cached from the layout's
+3D taxel spacing, capped at 7 mm.
+
+The color scale runs from white (low) to red (high). Defaults are **display
+parameters, not sensor calibration or physical full scales**:
+UINT8 uses 0..80 (legacy fabric-glove range), INT16 uses 0..32767, other
+integers use 0..their positive type maximum, and floats use 0..1. Raw INT16 counts
+can be much smaller than 32767; use `--tactile-range MIN MAX` to set a useful fixed
+range, e.g. 0..2000 above. This override applies to all tactile scalar groups/topics,
+not to skeleton scenes, and does not enable `--scene` on its own. MIN and MAX must
+be finite, strictly increasing, with a finite span. Programmatic callers can use
+`run_bridge(..., derive_scene=True, tactile_range=(0, 2000))` or
+`TactileSceneDeriver(value_range=(0, 2000))` from the display submodules.
+
+Intensity is clipped to 0..1 (white to red); signed readings below MIN stay white
+instead of producing invalid colors. There is no per-frame
+auto-ranging, conversion to newtons, zeroing, or mutation of the raw stream.
+Layouts/decoders are cached until the layout bytes change; scenes stay throttled
+to about 30 fps. Scalar validation still runs on every raw frame, so NaN/Inf or
+truncated data is diagnosed even between scene updates. Invalid layouts invalidate
+the old decoder before reporting an
+error; unsupported types, ambiguous fields and truncated payloads are errors,
+not zero-filled data. The bridge reports these tactile-input errors to stderr
+with the topic and skips only the derived tactile scene, not raw capture, camera
+preview or other scene derivers. Identical consecutive errors are logged once
+until recovery. A bad layout leaves that topic's scene disabled until a valid
+layout arrives; a bad frame is skipped until a valid frame arrives. Unexpected
+rendering/programming errors still propagate instead of being silently swallowed.
+
+Live TCP sources (including the launcher) accept new stream IDs for an existing
+topic only when announced by the same device; another device claiming that topic
+is still reported as a collision. Foxglove channels are reused for unchanged
+topic/schema pairs across replugging, and a schema change replaces only that
+topic's channel rather than resetting other camera or tactile views. If browser
+video transcoding is enabled, rebinding retires only that topic's old worker and
+cancels its queued/in-flight output before starting the replacement. Other cameras
+keep running. Natural MCAP EOF drains the accepted video input queue before
+reporting completion; disconnecting cancels it instead. The video wrapper keeps
+its live-preview frame-dropping and codec-buffering behavior, not lossless video
+replay. Serial and MCAP replay keep their strict registry behavior.
+
 ### Recording while you watch
 
 `McapWriter.write(message, channel)` takes the rows straight from `read_serial` (same order):
@@ -164,3 +227,7 @@ reachable through the submodules (`visio_schema.transport`, `visio_schema.wire.c
 `visio_schema.routing`). They are **advanced/internal** — useful for building a bus or a custom
 transport, but not part of the [stability guarantee](../AGENTS.md). For the byte-level details, see
 the [protocol reference](protocol/).
+
+For provider-backed MCAP parts that cannot all fit on local disk, see
+[on-demand reader sessions](reader-sharding.md). This advanced reader API leaves storage and
+cache ownership with the caller and does not widen the package-root facade.

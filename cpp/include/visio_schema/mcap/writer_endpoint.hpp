@@ -42,6 +42,25 @@ using visio_schema::wire::Message;
 // the Send() caller's thread (the bus dispatch thread).
 using StreamResolver = std::function<const Channel*(std::uint32_t)>;
 
+// One owner-serialized observation. Payload counts and touched arena chunks
+// are separate quantities: neither is an allocation/RSS total. The release
+// payload has already left its entry; its chunk is being returned outside mu_.
+struct McapMemoryStats {
+  std::uint64_t read_ns = 0;
+  std::size_t queued_payload_bytes = 0;
+  std::size_t batch_payload_bytes = 0;
+  std::size_t release_payload_bytes = 0;
+  std::uint64_t peak_held_payload_bytes = 0;
+  bool reclaim_in_flight = false;
+  PayloadArena::Memory arena;
+  std::uint64_t arena_fallbacks = 0;
+  // Live entry counts/sizeof only; deque storage and allocator overhead
+  // remain separate. Neither these nor the arena counters measure RSS.
+  std::size_t queued_entries = 0;
+  std::size_t batch_entries = 0;
+  std::size_t entry_size = 0;
+};
+
 // The writer thread's view of the storage device — its write-stall pattern.
 struct McapWriterStats {
   std::uint64_t writes = 0;
@@ -113,8 +132,20 @@ class McapWriterEndpoint : public transport::Endpoint {
 
   void Start(InboundFn on_inbound,
              ClosedFn on_closed) override;  // spawn writer thread
-  void Send(const Message& msg) override;   // resolve + enqueue
-  void Stop() override;                     // stop+join, finalize
+  // Setup-only: create the same worker, paused before it reads the writer.
+  // ArmStart may then set the target. Always ActivatePrepared, even without
+  // video or traffic. Start alone does not release a prepared worker.
+  // Preparing an already running worker is a programming error.
+  void PrepareStart();
+  void ActivatePrepared();  // release the prepared worker; never spawn
+  void Send(const Message& msg) override;  // resolve + enqueue
+  // Same caller serialization and reclaim wait as Send. Accepted means this
+  // call entered the queue, not retained/written/durable data: the original
+  // policy may evict older entries now or this entry on a later call.
+  // Unsupported preserves resolve/filter order, including after Stop.
+  // Exceptions propagate; this does not add a retry or nonblocking promise.
+  transport::Endpoint::SendResult Enqueue(const Message& msg);
+  void Stop() override;                    // stop+join, finalize
   // Requests drain + durable close on mcap_wr. False means still in flight;
   // caller MUST retain this endpoint and its storage claim until completion.
   bool StopFor(std::chrono::milliseconds timeout);
@@ -141,6 +172,9 @@ class McapWriterEndpoint : public transport::Endpoint {
   // drains to the writer thread.
   std::uint64_t bytes_written() const;
   McapWriterStats stats() const;
+  // Bounded try-lock: contention is unknown, never a zero-memory reading.
+  // Does not touch the writer's private staging or perform storage I/O.
+  std::optional<McapMemoryStats> memory_stats() const;
 
   // True once the recording cannot go on: storage refused a write for good
   // (read-only, full, or its device gone) or the next part could not be
@@ -159,11 +193,10 @@ class McapWriterEndpoint : public transport::Endpoint {
 
   // Wait only on the command worker. SD I/O and bus dispatch never wait here.
   bool WaitForStart(std::chrono::milliseconds timeout);
-  void ArmStart(
-      wire::SyncPoint target,
-      std::chrono::milliseconds wait = std::chrono::milliseconds::zero()) {
-    writer_->ArmStart(target, wait);
-  }
+  // Only before worker start or while prepared. Stop/activation ends setup;
+  // later calls throw rather than race the writer's target and deadline.
+  void ArmStart(wire::SyncPoint target, std::chrono::milliseconds wait =
+                                            std::chrono::milliseconds::zero());
   McapWriter::StartStatus start_status() const {
     return writer_->start_status();
   }
@@ -196,7 +229,8 @@ class McapWriterEndpoint : public transport::Endpoint {
   static std::string_view PayloadOf(const Entry& e);
   void WriterLoop();
   void Finalize() noexcept;
-  void DrainBatch(std::deque<Entry>& batch);  // timed writer_->Write
+  void SpawnWorker(bool deferred);            // stop_mu_ and mu_ held
+  void DrainBatch(std::deque<Entry> &batch);
   void ReleaseFront(std::deque<Entry>& entries,
                     std::unique_lock<std::mutex>& lock);
   void NoteDrop(std::size_t n);
@@ -234,7 +268,12 @@ class McapWriterEndpoint : public transport::Endpoint {
   // The batch the writer thread swapped out and is writing. Only that thread
   // touches it; it pops and clears under mu_, because that frees arena_.
   std::deque<Entry> batch_;
+  std::size_t batch_payload_bytes_ = 0;
+  std::size_t release_payload_bytes_ = 0;
+  bool release_from_queue_ = false;
+  std::uint64_t peak_held_payload_bytes_ = 0;
   bool stop_ = false, finalized_ = false, finalizing_inline_ = false;
+  bool deferred_start_ = false;     // guarded by mu_; startup wait only
   bool reclaim_in_flight_ = false;  // writer claim only; guarded by mu_
   std::thread thread_;
 
