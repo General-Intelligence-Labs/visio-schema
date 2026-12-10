@@ -27,6 +27,8 @@ jobs:
           fetch-depth: 0          # `make breaking` needs history for the merge-base
 
       - uses: bufbuild/buf-setup-action@v1
+        with:
+          github_token: ${{ github.token }}
 
       - run: make lint
 
@@ -106,6 +108,8 @@ jobs:
           python-version: "3.11"
           cache: pip
       - uses: bufbuild/buf-setup-action@v1
+        with:
+          github_token: ${{ github.token }}
 
       # protoc comes from the grpcio-tools WHEEL, not apt's protobuf-compiler.
       # That is nanopb's own resolution order, not a workaround --
