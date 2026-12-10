@@ -2,6 +2,7 @@
 scenarios on every profile, plus what a scenario cannot say."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import hmac
 import shutil
@@ -13,7 +14,7 @@ from google.protobuf import descriptor_pool, json_format, message_factory
 from google.protobuf.descriptor_pb2 import FileDescriptorSet
 
 from visio_schema import read_mcap
-from visio_schema.plugin import cli
+from visio_schema.plugin import cli, wasm
 from visio_schema.plugin.build import compile_plugin, custom_descriptors
 from visio_schema.plugin.manifest import load_project
 from visio_schema.plugin.profiles import load_profiles
@@ -155,3 +156,38 @@ def test_uploader_sends_whole_files_and_resumes_from_its_ledger(example, wasi_sd
         r.run_until(r.clock_ns + 10**9)
         assert r.http_calls == []
         assert any("3 part(s) on the card" in line for _, line in r.logs)
+
+
+def test_uploader_retries_a_part_the_device_holds(example, wasi_sdk) -> None:
+    """EBUSY on open (a recording, the device's own upload or a format holds
+    the session) is not "gone from the card": the part waits for the next
+    30 s rescan and is sent then."""
+    root = example("recording_uploader")
+    project, module = _compiled(root, wasi_sdk)
+    settings = {"endpoint": "http://192.168.1.10:8000"}
+    with _uploader(root, module, project, settings, http=[HttpStub(status=200)]) as r:
+        held_until = r.clock_ns + 10 * 10**9
+        real_open = r.open_recording
+
+        def open_recording(path: str):
+            if "session_00001" in path and r.clock_ns < held_until:
+                return errno.EBUSY, -1
+            return real_open(path)
+
+        r.open_recording = open_recording
+        assert r.start(), r.host.last_error
+        r.run_until(r.clock_ns + 10**9)
+        before = [urlsplit(c.url).path for c in r.http_calls]
+        r.run_until(r.start_ns + 32 * 10**9)
+        after = [urlsplit(c.url).path for c in r.http_calls]
+        logs = [line for _, line in r.logs]
+    assert before == ["/session_00002/part_0000.mcap"]
+    assert after == [*before, "/session_00001/part_0000.mcap", "/session_00001/session.json"]
+    assert any("session_00001/part_0000.mcap" in line and "later" in line for line in logs)
+
+
+def test_uploader_syncs_its_ledger(example, wasi_sdk) -> None:
+    """The ledger is what makes the upload resumable, so each line is made
+    durable (recordings.md's upload pattern): the module calls fsync."""
+    _, module = _compiled(example("recording_uploader"), wasi_sdk)
+    assert ("wasi_snapshot_preview1", "fd_sync", "func") in wasm.parse(module).imports

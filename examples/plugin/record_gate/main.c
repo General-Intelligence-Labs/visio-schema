@@ -73,14 +73,29 @@
  * the field it reads.
  *
  * ===========================================================================
- * A limitation of this example
+ * Two shapes of IMU message
  * ===========================================================================
  *
- * The worn check reads IMU topics that carry one Quaternion per message.
- * A device configured to bundle its IMU samples publishes ImuQuat messages
- * instead; this example ignores those topics, so on such a device nothing
- * ever counts as moving and every start is refused as "not worn". The
- * imu_motion example shows how to read both shapes. */
+ * An IMU's orientation topic carries either one Quaternion per message, or
+ * an ImuQuat bundle of several samples per message, depending on how the
+ * device is configured. The topic's schema name (in its TopicInfo) says
+ * which, so on_topic decides per topic and never from the topic's spelling.
+ * The worn check needs one orientation every few tens of milliseconds, not
+ * every sample, so a bundle counts as its last sample: one orientation per
+ * message, whichever the shape.
+ *
+ * ===========================================================================
+ * Whose CaptureState
+ * ===========================================================================
+ *
+ * On a rig's head the CaptureState pattern also matches each limb's
+ * /<limb>/capture_state, and a topic's name does not say which device is
+ * the head. The plugin does not need to know: the device counts as
+ * recording while any CaptureState topic has said so within the last
+ * STATE_FRESH_NS. Each is published on every change and at least once a
+ * second, so a member that stops recording, or leaves the rig, stops
+ * counting within that time, and a limb that reports idle while the head
+ * records cannot hide the head's recording. */
 #include <math.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -90,16 +105,30 @@
 #include "visio_pb.h"     /* the SDK's minimal protobuf reader and writer */
 #include "visio_plugin.h" /* the plugin ABI */
 
-/* Topic handles are small integers; these tables are indexed by them. */
+/* The most subscribed topics kept (see topic_for); one past that is ignored. */
 #define MAX_TOPICS 64
 /* IMU topics followed for the worn check: the head's and its limbs'. */
 #define MAX_SOURCES 8
+/* How long a CaptureState saying "recording" counts: three of the device's
+ * once-a-second publications (see "Whose CaptureState" above). */
+#define STATE_FRESH_NS 3000000000LL
 
-/* What a topic handle refers to; KIND_NONE (0) for anything not used. */
-enum kind { KIND_NONE = 0, KIND_BUTTON, KIND_CAPTURE_STATE, KIND_QUAT };
+/* What a topic handle refers to; KIND_NONE (0) for anything not used.
+ * KIND_QUAT carries one Quaternion per message, KIND_QUAT_BUNDLE an ImuQuat
+ * bundle of several. */
+enum kind { KIND_NONE = 0, KIND_BUTTON, KIND_CAPTURE_STATE, KIND_QUAT, KIND_QUAT_BUNDLE };
 
-static enum kind topics[MAX_TOPICS];  /* indexed by topic handle */
-static int topic_source[MAX_TOPICS]; /* quat topics: index into last_quat */
+/* One subscribed topic: its handle and what it is. */
+struct topic {
+    int32_t handle;
+    enum kind kind;
+    int source;           /* IMU topics: index into last_quat */
+    /* CaptureState topics: the capture time of its latest message if that
+     * said recording, 0 if it said anything else (or none has arrived). */
+    int64_t recording_ns;
+};
+static struct topic topics[MAX_TOPICS]; /* the first topic_count are in use */
+static int topic_count;
 
 /* The settings (see load_settings). */
 static char start_id[32], stop_id[32];
@@ -113,13 +142,14 @@ static int sources;               /* IMU topics seen so far */
 /* When any IMU last moved faster than worn_rad_s, on the capture clock;
  * -1 = never since the plugin started. */
 static int64_t last_moved_ns = -1;
-/* Whether the device is recording, from the latest CaptureState. */
-static bool recording;
 /* The request id of the StartRecording in flight, -1 when there is none, so
  * its answer can be told apart from the answers to other commands. */
 static int32_t start_request = -1;
-/* Where each event's payload is copied; events come one at a time. */
-static uint8_t payload[2048];
+/* Where each event's payload is copied; events come one at a time. An
+ * ImuQuat sample takes about 46 bytes, so 4 KiB holds a bundle of some 80:
+ * more than a 33 ms bundle period gives at any IMU rate the boards use. A
+ * larger payload is skipped (on_message). */
+static uint8_t payload[4096];
 
 /* ---- settings -------------------------------------------------------------- */
 
@@ -148,6 +178,19 @@ static void load_settings(void) {
     worn_rad_s = atof(text);
 }
 
+/* ---- recording state ------------------------------------------------------- */
+
+/* Whether the device counts as recording at `now_ns` (a capture time): some
+ * CaptureState topic said so within the last STATE_FRESH_NS. A message
+ * stamped a little after `now_ns` (another member's, delivered first) gives
+ * a negative age, which counts as fresh. */
+static bool recording_at(int64_t now_ns) {
+    for (int i = 0; i < topic_count; i++)
+        if (topics[i].recording_ns > 0 && now_ns - topics[i].recording_ns < STATE_FRESH_NS)
+            return true;
+    return false;
+}
+
 /* ---- commands --------------------------------------------------------------- */
 
 /* Send the device a control.Command whose body is the empty message at
@@ -173,7 +216,7 @@ enum { COMMAND_START_RECORDING = 10, COMMAND_STOP_RECORDING = 11 };
 
 /* The start button was pressed at `capture_ns`. */
 static void on_start(int64_t capture_ns) {
-    if (recording) {
+    if (recording_at(capture_ns)) {
         visio_logf(VISIO_LOG_INFO, "start: already recording");
         return;
     }
@@ -222,12 +265,27 @@ static void on_command_result(int32_t request) {
 
 /* ---- inputs ----------------------------------------------------------------- */
 
+/* The topic `handle` names, or NULL if on_topic never kept it. A handle is
+ * the device's own id for the topic (on a device, the bus's stream id: 16 and
+ * up, and past 64 on a rig's head), so it is looked up here rather than used
+ * as an index. */
+static struct topic *topic_for(int32_t handle) {
+    for (int i = 0; i < topic_count; i++)
+        if (topics[i].handle == handle) return &topics[i];
+    return NULL;
+}
+
 /* VISIO_EVENT_TOPIC: a subscribed topic exists. Record what kind it is, by
  * its schema name (TopicInfo field 2); the topic's name does not matter
  * here, so field 1 is not read. Every IMU topic gets its own slot in
  * last_quat, up to MAX_SOURCES. */
 static void on_topic(int32_t handle) {
-    if (handle < 0 || handle >= MAX_TOPICS) return;
+    struct topic *t = topic_for(handle);
+    if (!t) {
+        if (topic_count == MAX_TOPICS) return; /* full: this topic is ignored */
+        t = &topics[topic_count++];
+        t->handle = handle;
+    }
     int32_t n = visio_event_read_all(payload, sizeof payload);
     char schema[96] = "";
     visio_pbr r;
@@ -235,14 +293,18 @@ static void on_topic(int32_t handle) {
     visio_pbr_init(&r, payload, n > 0 ? (uint32_t)n : 0);
     while (visio_pbr_next(&r, &f) == 1)
         if (f.field == 2) visio_pbf_str(&f, schema, sizeof schema); /* TopicInfo.schema_name */
-    topics[handle] = KIND_NONE;
-    if (strcmp(schema, "visio_schema.v1.sensor.ButtonEvent") == 0) topics[handle] = KIND_BUTTON;
-    if (strcmp(schema, "visio_schema.v1.sensor.CaptureState") == 0)
-        topics[handle] = KIND_CAPTURE_STATE;
-    /* One Quaternion per message only; see "A limitation" in the header. */
-    if (strcmp(schema, "visio_schema.v1.ros.geometry_msgs.Quaternion") == 0 && sources < MAX_SOURCES) {
-        topics[handle] = KIND_QUAT;
-        topic_source[handle] = sources++;
+    t->kind = KIND_NONE;
+    t->recording_ns = 0;
+    if (strcmp(schema, "visio_schema.v1.sensor.ButtonEvent") == 0) t->kind = KIND_BUTTON;
+    if (strcmp(schema, "visio_schema.v1.sensor.CaptureState") == 0) t->kind = KIND_CAPTURE_STATE;
+    /* An IMU orientation, in either shape ("Two shapes of IMU message" in
+     * the header), takes the next slot in last_quat. */
+    enum kind imu = KIND_NONE;
+    if (strcmp(schema, "visio_schema.v1.ros.geometry_msgs.Quaternion") == 0) imu = KIND_QUAT;
+    if (strcmp(schema, "visio_schema.v1.sensor.ImuQuat") == 0) imu = KIND_QUAT_BUNDLE;
+    if (imu != KIND_NONE && sources < MAX_SOURCES) {
+        t->kind = imu;
+        t->source = sources++;
     }
 }
 
@@ -265,16 +327,16 @@ static void on_button(const visio_pbr *msg, int64_t capture_ns) {
         visio_logf(VISIO_LOG_WARNING, "stop_recording refused");
 }
 
-/* A CaptureState: is the device recording? Its state is field 4, an enum
- * where STATE_RECORDING = 1. A missing field is the enum's 0 (idle), which
- * is why `recording` is reset before reading: protobuf leaves out fields
- * that hold their default. */
-static void on_capture_state(const visio_pbr *msg) {
+/* A CaptureState on topic `t`: is that member recording? Its state is
+ * field 4, an enum where STATE_RECORDING = 1. A missing field is the enum's
+ * 0 (idle), which is why the topic's entry is cleared before reading:
+ * protobuf leaves out fields that hold their default. */
+static void on_capture_state(struct topic *t, const visio_pbr *msg, int64_t capture_ns) {
     visio_pbr r = *msg;
     visio_pbf f;
-    recording = false;
+    t->recording_ns = 0;
     while (visio_pbr_next(&r, &f) == 1)
-        if (f.field == 4) recording = f.value == 1; /* CaptureState.state, STATE_RECORDING */
+        if (f.field == 4 && f.value == 1) t->recording_ns = capture_ns; /* .state, STATE_RECORDING */
 }
 
 /* A double field arrives as its 64 raw bits (wire type I64); reinterpret
@@ -285,26 +347,35 @@ static double as_double(uint64_t bits) {
     return d;
 }
 
-/* An IMU orientation on topic slot `source`. If the IMU turned faster than
- * worn_rad_s since its previous sample, note the time as last_moved_ns.
+/* A Quaternion's x, y, z, w (fields 1..4, doubles) into q, normalised.
+ * False for an all-zero quaternion, which is no orientation. The same
+ * reader serves both shapes: ros.geometry_msgs.Quaternion and the
+ * foxglove.Quaternion inside an ImuQuat sample number their fields alike. */
+static bool read_quat(const uint8_t *data, uint32_t len, double q[4]) {
+    visio_pbr r;
+    visio_pbf f;
+    q[0] = q[1] = q[2] = q[3] = 0;
+    visio_pbr_init(&r, data, len);
+    while (visio_pbr_next(&r, &f) == 1)
+        if (f.field >= 1 && f.field <= 4 && f.wire == VISIO_PB_I64) q[f.field - 1] = as_double(f.value);
+    const double norm = sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    if (norm < 1e-9) return false;
+    for (int i = 0; i < 4; i++) q[i] /= norm;
+    return true;
+}
+
+/* An orientation `q` of the IMU in slot `source`, at `capture_ns`. If the
+ * IMU turned faster than worn_rad_s since its previous orientation, note
+ * the time as last_moved_ns.
  *
  * The angle between two unit quaternions p and q is 2 * acos(|p . q|): the
  * dot product is the cosine of half the rotation between them, and the
  * absolute value picks the short way round (q and -q are the same
  * orientation). Angle over elapsed time is the average angular speed. */
-static void on_quat(int source, const visio_pbr *msg, int64_t capture_ns) {
-    visio_pbr r = *msg;
-    visio_pbf f;
-    double q[4] = {0, 0, 0, 0}; /* x, y, z, w: Quaternion fields 1..4, doubles */
-    while (visio_pbr_next(&r, &f) == 1)
-        if (f.field >= 1 && f.field <= 4 && f.wire == VISIO_PB_I64) q[f.field - 1] = as_double(f.value);
-    /* Normalise; an all-zero quaternion is no orientation and is skipped. */
-    const double norm = sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
-    if (norm < 1e-9) return;
-    for (int i = 0; i < 4; i++) q[i] /= norm;
+static void on_orientation(int source, const double q[4], int64_t capture_ns) {
     double *prev = last_quat[source];
     const int64_t dt = capture_ns - last_quat_ns[source];
-    /* last_quat_ns is 0 until this topic's first sample has been stored. */
+    /* last_quat_ns is 0 until this IMU's first orientation has been stored. */
     if (last_quat_ns[source] > 0 && dt > 0) {
         double dot = fabs(prev[0] * q[0] + prev[1] * q[1] + prev[2] * q[2] + prev[3] * q[3]);
         /* Rounding can push the dot product a hair above 1, where acos is
@@ -312,22 +383,56 @@ static void on_quat(int source, const visio_pbr *msg, int64_t capture_ns) {
         const double angle = 2.0 * acos(dot > 1.0 ? 1.0 : dot);
         if (angle / ((double)dt * 1e-9) > worn_rad_s) last_moved_ns = capture_ns;
     }
-    memcpy(prev, q, sizeof q);
+    memcpy(prev, q, 4 * sizeof *q);
     last_quat_ns[source] = capture_ns;
+}
+
+/* A message of one Quaternion: the message is the quaternion. */
+static void on_quat(int source, const uint8_t *data, uint32_t len, int64_t capture_ns) {
+    double q[4];
+    if (read_quat(data, len, q)) on_orientation(source, q, capture_ns);
+}
+
+/* An ImuQuat bundle: samples (field 2), each an ImuQuatSample with
+ * t_offset_ns (field 1, from the bundle's first sample, whose time is the
+ * message's capture time) and orientation (field 2, a foxglove.Quaternion).
+ * Only the last sample is used ("Two shapes of IMU message" above). */
+static void on_quat_bundle(int source, const uint8_t *data, uint32_t len, int64_t capture_ns) {
+    visio_pbr r, sr;
+    visio_pbf f, g;
+    double q[4], last[4];
+    int64_t last_ns = -1;
+    visio_pbr_init(&r, data, len);
+    while (visio_pbr_next(&r, &f) == 1) {
+        if (f.field != 2 || f.wire != VISIO_PB_LEN) continue; /* ImuQuat.samples */
+        uint64_t offset_ns = 0;
+        bool have = false;
+        visio_pbr_init(&sr, f.data, f.len);
+        while (visio_pbr_next(&sr, &g) == 1) {
+            if (g.field == 1) offset_ns = g.value;                         /* .t_offset_ns */
+            if (g.field == 2) have = read_quat(g.data, g.len, q);          /* .orientation */
+        }
+        if (!have) continue;
+        memcpy(last, q, sizeof q);
+        last_ns = capture_ns + (int64_t)offset_ns;
+    }
+    if (last_ns >= 0) on_orientation(source, last, last_ns);
 }
 
 /* VISIO_EVENT_MESSAGE: copy the payload out, then hand it to the reader for
  * its topic's kind. `capture_ns` is the message's capture time. */
 static void on_message(int32_t handle, int64_t capture_ns) {
-    if (handle < 0 || handle >= MAX_TOPICS || topics[handle] == KIND_NONE) return;
+    struct topic *t = topic_for(handle);
+    if (!t || t->kind == KIND_NONE) return;
     int32_t n = visio_event_read_all(payload, sizeof payload);
     if (n < 0) return; /* larger than the buffer: skip it */
     visio_pbr msg;
     visio_pbr_init(&msg, payload, (uint32_t)n);
-    switch (topics[handle]) {
+    switch (t->kind) {
         case KIND_BUTTON: on_button(&msg, capture_ns); break;
-        case KIND_CAPTURE_STATE: on_capture_state(&msg); break;
-        case KIND_QUAT: on_quat(topic_source[handle], &msg, capture_ns); break;
+        case KIND_CAPTURE_STATE: on_capture_state(t, &msg, capture_ns); break;
+        case KIND_QUAT: on_quat(t->source, payload, (uint32_t)n, capture_ns); break;
+        case KIND_QUAT_BUNDLE: on_quat_bundle(t->source, payload, (uint32_t)n, capture_ns); break;
         case KIND_NONE: break;
     }
 }

@@ -161,6 +161,114 @@ def test_a_request_needing_an_unknown_feature_is_unsupported(make_plugin) -> Non
     assert [c.url for c in r.http_calls] == ["http://10.23.50.1/a"]
 
 
+_ALLOWANCE_PROBE = r"""
+#include <stdio.h>
+#include "visio_plugin.h"
+
+static int32_t out;
+static uint8_t big[65537];
+
+static void burst(const char *tag) {
+    static uint8_t msg[100];
+    long sent = 0;
+    int32_t rc;
+    while ((rc = visio_publish(out, msg, sizeof msg, 0)) == 0) sent++;
+    printf("%s_published=%ld\n%s_publish_rc=%d\n", tag, sent, tag, rc);
+}
+
+int32_t visio_init(void) {
+    static const uint8_t get_state[] = {0x0a, 0x01, 'x'}; /* target_device "x" */
+    long commands = 0;
+    int32_t rc;
+    out = visio_output_str("motion", "foxglove.Log");
+    printf("too_big=%d\n", visio_publish(out, big, sizeof big, 0));
+    burst("first");
+    while ((rc = visio_command(get_state, sizeof get_state)) > 0) commands++;
+    printf("commands=%ld\ncommand_rc=%d\n", commands, rc);
+    visio_timer(1000, 0);
+    return 0;
+}
+
+void visio_event(int32_t k, int32_t h, int32_t s, int64_t v) {
+    if (k == VISIO_EVENT_TIMER) burst("later");
+}
+"""
+
+
+def test_publish_and_command_stop_at_the_boards_allowance(make_plugin) -> None:
+    """What a plugin sends costs the device outside the plugin's CPU budget,
+    so the profile bounds it per second: past it, ERROR_LIMIT, not a queue."""
+    project, module = make_plugin(_ALLOWANCE_PROBE, tables="""
+[[outputs]]
+topic = "motion"
+schema_name = "foxglove.Log"
+""")
+    r = _run(project, module, until_ms=1500)
+    assert r.running, r.host.last_error
+    v = _values(r)
+    rt = EGO.runtime
+    assert v["too_big"] == "-2"  # larger than a whole second's bytes
+    assert int(v["first_published"]) == rt["publish_messages_per_second"]
+    assert v["first_publish_rc"] == v["later_publish_rc"] == v["command_rc"] == "-2"
+    assert int(v["commands"]) == rt["commands_per_second"]
+    assert int(v["later_published"]) == rt["publish_messages_per_second"]
+    assert r.counters()["messages_published"] == 2 * rt["publish_messages_per_second"]
+
+
+_BYTES_PROBE = r"""
+#include <stdio.h>
+#include "visio_plugin.h"
+
+int32_t visio_init(void) {
+    static uint8_t msg[1000];
+    int32_t out = visio_output_str("motion", "foxglove.Log");
+    long sent = 0;
+    int32_t rc;
+    while ((rc = visio_publish(out, msg, sizeof msg, 0)) == 0) sent++;
+    printf("sent=%ld\nrc=%d\n", sent, rc);
+    return 0;
+}
+
+void visio_event(int32_t k, int32_t h, int32_t s, int64_t v) {}
+"""
+
+
+def test_publish_stops_at_the_boards_bytes_per_second(make_plugin) -> None:
+    """Larger messages run out of the second's bytes before its count."""
+    project, module = make_plugin(_BYTES_PROBE, tables="""
+[[outputs]]
+topic = "motion"
+schema_name = "foxglove.Log"
+""")
+    r = _run(project, module)
+    assert r.running, r.host.last_error
+    v = _values(r)
+    rt = EGO.runtime
+    assert rt["publish_bytes_per_second"] // 1000 < rt["publish_messages_per_second"]
+    assert int(v["sent"]) == rt["publish_bytes_per_second"] // 1000
+    assert v["rc"] == "-2"
+
+
+def test_log_lines_past_the_boards_allowance_are_dropped_and_counted(make_plugin) -> None:
+    """A chatty plugin loses lines, not the device's log: past the second's
+    allowance a line is dropped and counted."""
+    limit = EGO.runtime["log_lines_per_second"]
+    project, module = make_plugin(r"""
+#include <stdio.h>
+#include "visio_plugin.h"
+int32_t visio_init(void) {
+    for (int i = 0; i < %d; ++i) printf("line %%d\n", i);
+    return 0;
+}
+void visio_event(int32_t k, int32_t h, int32_t s, int64_t v) {}
+""" % (2 * limit))
+    r = _run(project, module)
+    assert r.running, r.host.last_error
+    lines = [line for _, line in r.logs if line.startswith("line ")]
+    assert lines == [f"line {i}" for i in range(limit)]
+    assert r.counters()["log_lines_dropped"] == limit
+
+
 # ---- hostile plugins fail for the right reason ------------------------------------------------
 
 def test_an_endless_loop_hits_the_instruction_limit(make_plugin) -> None:

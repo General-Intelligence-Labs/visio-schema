@@ -68,7 +68,8 @@ class _Manifest(Structure):
 #: vph_limits, in order: host.hpp's Limits, which a profile's [runtime] sets.
 LIMIT_FIELDS = ("stack_kb", "instructions_per_call", "max_http_in_flight",
                 "max_digests_in_flight", "max_output_topics", "max_timers", "max_open_files",
-                "log_lines_per_second", "queue_bytes")
+                "log_lines_per_second", "publish_messages_per_second",
+                "publish_bytes_per_second", "commands_per_second", "queue_bytes")
 
 
 class _Limits(Structure):

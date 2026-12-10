@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import io
 import itertools
+import os
 import re
+import threading
 import wave
 
 import pytest
@@ -12,7 +14,7 @@ from google.protobuf import descriptor_pb2
 
 from visio_schema.plugin import build, cli, toolchain, wasm
 from visio_schema.plugin import host as hostlib
-from visio_schema.plugin.device import DeviceLink, PluginClient, PluginCommandError
+from visio_schema.plugin.device import DeviceLink, PluginClient, PluginCommandError, open_link
 from visio_schema.plugin.manifest import ManifestError, load_project
 from visio_schema.plugin.package import (
     config_bytes,
@@ -449,6 +451,72 @@ def test_device_link_matches_results_by_command_id() -> None:
     ep.on_inbound(ep.held.pop(), ep)  # a late answer to the abandoned request is dropped
     assert link.request(command_pb2.Command(get_state=command_pb2.GetState())).ok
 
+
+
+class _Rig:
+    """A head's link: a limb announces first, the head a moment later, and
+    each answers on its own command_result channel. Only the head hosts plugins."""
+
+    def __init__(self) -> None:
+        self.on_inbound = None
+        self.sent: list[str] = []
+
+    @staticmethod
+    def _announce(name: str, sid: int) -> Message:
+        ch = Channel(id=sid, topic=f"/{name}/command_result", encoding="protobuf",
+                     schema_name="visio_schema.v1.control.CommandResult",
+                     schema_encoding="protobuf")
+        return Message(stream_id=1, payload=DeviceInfo(device_name=name,
+                                                       channels=[ch]).SerializeToString())
+
+    def start(self, on_inbound, on_closed=None) -> None:
+        self.on_inbound = on_inbound
+        on_inbound(self._announce("limb", 41), self)
+        threading.Timer(0.2, lambda: on_inbound(self._announce("head", 40), self)).start()
+
+    def send(self, msg: Message) -> None:
+        cmd = command_pb2.Command.FromString(msg.payload)
+        self.sent.append(cmd.target_device)
+        result = command_result_pb2.CommandResult(command_id=cmd.command_id, ok=True)
+        if cmd.target_device == "head":
+            result.state.plugin.CopyFrom(plugin_pb2.PluginState(id="com.example.p"))
+        sid = 40 if cmd.target_device == "head" else 41
+        self.on_inbound(Message(stream_id=sid, payload=result.SerializeToString()), self)
+
+    def stop(self) -> None:
+        pass
+
+
+def test_a_request_waits_for_its_devices_announce() -> None:
+    """On a serial port a device's first answer can beat its announce, and an
+    answer on a channel not yet mapped is dropped: the first command failed."""
+    link = DeviceLink(_Rig(), timeout_s=2)
+    cmd = command_pb2.Command(target_device="head", get_state=command_pb2.GetState())
+    assert link.request(cmd).state.HasField("plugin")
+    with pytest.raises(TimeoutError, match="nobody did not announce itself"):
+        DeviceLink(_Rig(), timeout_s=0.3).request(
+            command_pb2.Command(target_device="nobody", get_state=command_pb2.GetState()))
+
+
+def test_the_cli_manages_the_device_that_hosts_plugins() -> None:
+    """A rig's head relays an unaddressed command to its limbs, whose
+    'unsupported' could answer first; the CLI addresses the head."""
+    ep = _Rig()
+    assert cli._plugin_host(DeviceLink(ep, timeout_s=2)) == "head"
+    assert ep.sent == ["limb", "head"]
+    with pytest.raises(cli._Fail, match=r"no device on this link hosts plugins \(limb do not\)"):
+        cli._plugin_host(DeviceLink(_Rig(), timeout_s=0.1))
+
+
+def test_a_serial_port_that_cannot_be_opened_says_so(tmp_path) -> None:
+    port = tmp_path / "ttyACM9"
+    with pytest.raises(FileNotFoundError):
+        open_link(serial=str(port))
+    port.touch(mode=0o000)
+    if os.access(port, os.R_OK):
+        pytest.skip("running as a user who may open anything")
+    with pytest.raises(PermissionError):
+        open_link(serial=str(port))
 
 # ---- the CLI without a toolchain -------------------------------------------------------------
 

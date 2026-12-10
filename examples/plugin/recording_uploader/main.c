@@ -65,6 +65,15 @@
  * starts sending again, so uploads stay out of a recording's way. (A
  * SHA-256 being computed cannot be cancelled; its answer is dropped.)
  *
+ * On a rig's head the subscription also matches each limb's
+ * /<limb>/capture_state, and a topic's name does not say which device is
+ * the head. The plugin does not need to know: the device counts as
+ * recording while any CaptureState topic has said so within the last
+ * STATE_FRESH_NS. Each is published on every change and at least once a
+ * second, so a limb reporting idle cannot hide the head's recording, and a
+ * member that leaves the rig while recording stops counting within that
+ * time.
+ *
  * ===========================================================================
  * What it keeps in /data
  * ===========================================================================
@@ -127,14 +136,10 @@
  *     longer than PATH_CAP - 1 is skipped.
  *   - Of the endpoint setting only the scheme and host[:port] are used; a
  *     path in it is ignored.
- *   - A file that cannot be opened is taken as gone from the card and not
- *     tried again until the plugin restarts.
- *   - Every CaptureState received counts as the device's own. On a rig's
- *     head, the "*" in the subscription also matches each limb's
- *     /<limb>/capture_state, and this example does not tell them apart.
  *   - One PUT per file, never a multipart upload: S3 limits a single PUT
  *     to 5 GiB. */
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -155,6 +160,11 @@
 #define RESCAN_MS 30000  /* how often failed parts are retried and new ones looked for */
 #define TIMEOUT_MS 600000 /* one PUT, connect to last byte: 10 min */
 #define LEDGER "/data/ledger"
+/* CaptureState topics followed: the device's, and on a rig each limb's. */
+#define MAX_TOPICS 16
+/* How long a CaptureState saying "recording" counts: three of the device's
+ * once-a-second publications (see "Recording comes first"). */
+#define STATE_FRESH_NS 3000000000LL
 #define LEARNED "/data/learned"
 
 /* ---- settings ------------------------------------------------------------------ */
@@ -516,7 +526,15 @@ struct slot {
 };
 
 static struct slot slots[MAX_SLOTS];
-static bool recording;       /* from the latest CaptureState */
+static bool recording;       /* any member recording, from the CaptureStates */
+/* One CaptureState topic: its handle, and the capture time of its latest
+ * message if that said recording, 0 if it said anything else. */
+struct member {
+    int32_t handle;
+    int64_t recording_ns;
+};
+static struct member members[MAX_TOPICS]; /* the first member_count are in use */
+static int member_count;
 static int32_t status_out = -1; /* the uploader/status output's handle */
 
 /* Transfers in flight. */
@@ -695,8 +713,16 @@ static bool start_one(struct slot *s) {
     /* Opening a recording takes a lease on it from the device's storage
      * manager, held until close (docs/plugin/recordings.md). */
     s->fd = open(full, O_RDONLY);
-    if (s->fd < 0) {
+    if (s->fd < 0 && errno == ENOENT) {
         parts[i].state = PART_DONE; /* gone from the card: nothing to send */
+        return true;
+    }
+    if (s->fd < 0) {
+        /* EBUSY: a recording, the device's own upload of the session or a
+         * format holds it for now (docs/plugin/recordings.md). Like any
+         * other failure here, try again at the next rescan. */
+        visio_logf(VISIO_LOG_INFO, "%s: %s, later", parts[i].path, strerror(errno));
+        parts[i].failed = true;
         return true;
     }
     s->part = i;
@@ -775,13 +801,23 @@ static void on_http_body(struct slot *s, int32_t size) {
 
 /* Append a confirmed part to /data/ledger: its path, size, the digest the
  * runtime computed (or "-") and the store's HTTP status. Only the path is
- * read back (apply_ledger); the rest is a record for whoever reads the file. */
+ * read back (apply_ledger); the rest is a record for whoever reads the file.
+ *
+ * fflush hands the line to the device and fsync makes it durable, so a
+ * power cut cannot forget a part the store has already confirmed and send
+ * it again after the reboot (docs/plugin/recordings.md, the upload
+ * pattern). */
 static void ledger(const struct part *p, const uint8_t *digest, uint32_t len, uint32_t status) {
     char hex[65] = "-";
     if (len && len <= 32) visio_hex(digest, len, hex);
     FILE *f = fopen(LEDGER, "a");
-    if (!f) return;
+    if (!f) {
+        visio_logf(VISIO_LOG_WARNING, "ledger: %s", strerror(errno));
+        return;
+    }
     fprintf(f, "%s %llu %s %u\n", p->path, (unsigned long long)p->size, hex, status);
+    if (fflush(f) != 0 || fsync(fileno(f)) != 0)
+        visio_logf(VISIO_LOG_WARNING, "ledger: %s", strerror(errno));
     fclose(f);
 }
 
@@ -968,17 +1004,45 @@ static void pause_uploads(void) {
     if (cancelled) visio_logf(VISIO_LOG_INFO, "recording: paused, %d part(s) to send again", cancelled);
 }
 
-/* VISIO_EVENT_MESSAGE: a CaptureState. It arrives on every change and
- * once a second. Its state is field 4, STATE_RECORDING = 1; a missing
- * field is the enum's 0, idle. Act only on a change. */
-static void on_capture_state(void) {
+/* Whether any member counts as recording at `now_ns` (a capture time): its
+ * CaptureState said so within the last STATE_FRESH_NS. A message stamped a
+ * little after `now_ns` (another member's, delivered first) gives a
+ * negative age, which counts as fresh. */
+static bool recording_at(int64_t now_ns) {
+    for (int i = 0; i < member_count; i++)
+        if (members[i].recording_ns > 0 && now_ns - members[i].recording_ns < STATE_FRESH_NS)
+            return true;
+    return false;
+}
+
+/* The member whose CaptureState topic `handle` names, kept from its first
+ * message on; NULL once MAX_TOPICS are kept. A handle is the device's own id
+ * for the topic (on a device, the bus's stream id: 16 and up), so it is
+ * looked up here rather than used as an index. */
+static struct member *member_for(int32_t handle) {
+    for (int i = 0; i < member_count; i++)
+        if (members[i].handle == handle) return &members[i];
+    if (member_count == MAX_TOPICS) return NULL;
+    members[member_count] = (struct member){handle, 0};
+    return &members[member_count++];
+}
+
+/* VISIO_EVENT_MESSAGE: a CaptureState on topic `handle`, at `capture_ns`.
+ * One arrives from each member on every change and once a second. Its
+ * state is field 4, STATE_RECORDING = 1; a missing field is the enum's 0,
+ * idle. Note this member's state, then act only on a change of the
+ * device's as a whole. */
+static void on_capture_state(int32_t handle, int64_t capture_ns) {
+    struct member *m = member_for(handle);
+    if (!m) return;
     visio_pbr r;
     visio_pbf f;
-    bool was = recording;
-    recording = false;
+    m->recording_ns = 0;
     visio_pbr_init(&r, payload, (uint32_t)read_payload());
     while (visio_pbr_next(&r, &f) == 1)
-        if (f.field == 4) recording = f.value == 1; /* CaptureState.state: STATE_RECORDING */
+        if (f.field == 4 && f.value == 1) m->recording_ns = capture_ns; /* .state: STATE_RECORDING */
+    const bool was = recording;
+    recording = recording_at(capture_ns);
     if (recording && !was) pause_uploads();
     if (!recording && was) {
         /* A recording just ended: its session is new on the card. */
@@ -1034,13 +1098,13 @@ static void on_config_changed(void) {
 }
 
 /* Called for every event. TOPIC events are ignored: the only subscription
- * is to CaptureState, so every MESSAGE is one. There is nothing to save on
- * SHUTDOWN: the ledger is written as each part completes. */
+ * is to CaptureState, so every MESSAGE is one (value: its capture time).
+ * There is nothing to save on SHUTDOWN: the ledger is written as each part
+ * completes. */
 void visio_event(int32_t kind, int32_t handle, int32_t size, int64_t value) {
-    (void)value;
     struct slot *s = slot_for(handle); /* used only for request events */
     switch (kind) {
-        case VISIO_EVENT_MESSAGE: on_capture_state(); break;
+        case VISIO_EVENT_MESSAGE: on_capture_state(handle, value); break;
         case VISIO_EVENT_HTTP_HEAD: if (s) on_http_head(s); break;
         case VISIO_EVENT_HTTP_BODY: if (s) on_http_body(s, size); break;
         case VISIO_EVENT_HTTP_DONE: if (s) on_http_done(s); break;

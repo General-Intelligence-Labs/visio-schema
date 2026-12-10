@@ -70,7 +70,14 @@ either. A package that installs but fails to start stays installed, in
 **Recording.** `BEGIN`, `WRITE`, `COMMIT`, `REMOVE` and `ENABLE` are refused
 while the device records, with `busy_recording`. A transfer's staged bytes are
 kept, so a client resumes at `PluginState.staged_bytes` once the device is
-idle. Only one transfer is staged at a time.
+idle.
+
+**One transfer at a time.** A transfer belongs to the link whose `BEGIN` or
+`WRITE` it last accepted. For 5 s after that, `BEGIN` and `CANCEL` from any
+other link are refused with `busy`, so two clients cannot discard each other's
+bytes; retry once it ends. A `WRITE` at `staged_bytes` is never refused for
+this, which is how a client that reconnected resumes, and its link then owns
+the transfer.
 
 ### Configure
 
@@ -98,6 +105,7 @@ to the device at once.
 |---|---|
 | `unsupported` | The device has no plugin support |
 | `busy_recording` | Refused while recording (§2) |
+| `busy` | `BEGIN` or `CANCEL` while another link's transfer is in progress (§2) |
 | `no_transfer` | `WRITE` or `COMMIT` without a `BEGIN` |
 | `bad_offset` | `WRITE`'s offset is not the bytes accepted so far; `staged_bytes` says where to continue |
 | `digest_mismatch` | `COMMIT`: the staged bytes do not match `BEGIN`'s SHA-256; the transfer is discarded |

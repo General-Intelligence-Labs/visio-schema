@@ -47,6 +47,10 @@ _NS_PER_MS = 1_000_000
 _BODY_CHUNK = 64 * 1024
 _KEEP_BODY = 1 << 20  # request bodies up to this size are kept for inspection
 _MAX_EVENTS = 1_000_000  # a runaway plugin <-> device loop ends the run
+# The first topic handle. A device's handle is the bus's stream id for the
+# topic: 16 and up, and on a rig's head well past 64. Starting here makes a
+# plugin that indexes an array by handle fail in its tests, not on a device.
+_FIRST_TOPIC_HANDLE = 1000
 
 
 def core_limits(profile: Profile) -> dict:
@@ -261,7 +265,7 @@ class Runner:
         self._last_delivered[topic] = capture_ns
         handle = self._topics.get(topic)
         if handle is None:
-            handle = self._topics[topic] = len(self._topics)
+            handle = self._topics[topic] = _FIRST_TOPIC_HANDLE + len(self._topics)
             self.host.post_topic(handle, topic, schema)
         self.host.post(abi_pb2.EVENT_MESSAGE, handle, payload, capture_ns)
         return True

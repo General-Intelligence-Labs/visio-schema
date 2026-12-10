@@ -27,9 +27,19 @@ These are starting values, to be confirmed by measurement on each board.
 | Files open at once | 16 | 32 | `EMFILE` |
 | Queued messages | 256 KiB | 1 MiB | the message is dropped (`events_dropped`) |
 | Log lines | 20 per second | 50 per second | the line is dropped |
+| Messages published | 100 per second | 1,000 per second | `publish` returns `ERROR_LIMIT` |
+| Bytes published | 64 KiB per second | 1 MiB per second | `publish` returns `ERROR_LIMIT` |
+| Commands | 10 per second | 50 per second | `command` returns `ERROR_LIMIT` |
 
 A queued message counts its payload plus 32 bytes. Only messages are ever
 dropped; results, timers and the rest always arrive ([`abi.md`](abi.md#events)).
+
+Per-second limits count from the first call in a one-second window. Publishing
+and commands are limited apart from the CPU budget because neither costs the
+plugin much: the device carries every message to its clients and into the
+recording, and answers every command. On an RV1106 ego, 800 messages a second
+of 1 KiB took 26 points of its one core from the capture daemon, and each
+command costs it about 3 ms.
 
 ## CPU, measured exactly
 

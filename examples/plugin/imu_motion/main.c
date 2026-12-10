@@ -49,9 +49,11 @@
  * The events this plugin uses, in the order they arrive:
  *
  *   VISIO_EVENT_TOPIC            a topic matching the subscription exists.
- *                                handle = a small integer naming the topic
- *                                from now on; payload = TopicInfo (its name
- *                                and schema). Always before its first message.
+ *                                handle = a number naming the topic from now
+ *                                on (the device's own id for it: look it up,
+ *                                do not index an array with it); payload =
+ *                                TopicInfo (its name and schema). Always
+ *                                before its first message.
  *   VISIO_EVENT_MESSAGE          one message on that topic. handle = the same
  *                                integer; payload = the encoded protobuf;
  *                                value = capture time, ns.
@@ -106,9 +108,7 @@
 #include "visio_schema/v1/ros/geometry_msgs/quaternion.pb.h"   /* one orientation */
 #include "visio_schema/v1/sensor/imu_quat.pb.h"                /* a bundle of them */
 
-/* Topic handles are small integers the runtime hands out, one per topic. A
- * fixed table indexed by handle is the simplest map from handle to "what is
- * this topic"; a handle past the table's end is ignored. */
+/* The most subscribed topics kept (see topic_for); one past that is ignored. */
 #define MAX_TOPICS 64
 /* At most this many IMU sources (head, limbs...). A rig has a handful. */
 #define MAX_SOURCES 8
@@ -149,15 +149,18 @@ struct source {
     int64_t last_rate_ns;  /* when its last rate message went out */
 };
 
-/* One subscribed topic: how to decode it and which source it feeds. */
+/* One subscribed topic: its handle, how to decode it and which source it
+ * feeds. */
 struct topic {
+    int32_t handle;
     enum kind kind;
     int source; /* index into sources[], or -1 */
 };
 
 /* All state lives in globals. A plugin is one instance handling one event at
  * a time, so there is nothing to share or lock. */
-static struct topic topics[MAX_TOPICS];   /* indexed by topic handle */
+static struct topic topics[MAX_TOPICS];   /* the first topic_count are in use */
+static int topic_count;
 static struct source sources[MAX_SOURCES];
 static int source_count;
 static int32_t motion_out = -1;           /* the "motion" output's handle */
@@ -437,6 +440,17 @@ static void on_orientation(struct source *src, double x, double y, double z, dou
  * visio_event_read_all return a negative code and the event is skipped. */
 static uint8_t payload[4096];
 
+/* The topic `handle` names, or NULL if on_topic never kept it. A handle is
+ * the device's own id for the topic (on a device, the bus's stream id: 16 and
+ * up, and past 64 on a rig's head), so it is looked up here rather than used
+ * as an index. A plugin follows a handful of topics; a linear search per
+ * message costs nothing next to decoding it. */
+static struct topic *topic_for(int32_t handle) {
+    for (int i = 0; i < topic_count; i++)
+        if (topics[i].handle == handle) return &topics[i];
+    return NULL;
+}
+
 /* VISIO_EVENT_TOPIC: a topic matching the manifest's subscription (any
  * IMU's imu/<n>/quat, on this device or a limb) now exists. Remember, under
  * its handle, how to decode it and which source it feeds.
@@ -448,7 +462,6 @@ static uint8_t payload[4096];
  * For a message this small that is simpler than generating its nanopb
  * bindings. */
 static void on_topic(int32_t handle) {
-    if (handle < 0 || handle >= MAX_TOPICS) return;
     int32_t n = visio_event_read_all(payload, sizeof payload);
     if (n < 0) return;
     char topic[128] = "", schema[96] = "";
@@ -459,10 +472,15 @@ static void on_topic(int32_t handle) {
         if (f.field == 1) visio_pbf_str(&f, topic, sizeof topic);   /* TopicInfo.topic */
         if (f.field == 2) visio_pbf_str(&f, schema, sizeof schema); /* .schema_name */
     }
+    struct topic *t = topic_for(handle);
+    if (!t) {
+        if (topic_count == MAX_TOPICS) return; /* full: this topic is ignored */
+        t = &topics[topic_count++];
+        t->handle = handle;
+    }
     /* Decide by schema, never by the topic's spelling (see the header). A
      * schema this plugin does not understand leaves the topic KIND_NONE, and
      * its messages are ignored. */
-    struct topic *t = &topics[handle];
     t->kind = KIND_NONE;
     if (strcmp(schema, SCHEMA_QUAT) == 0) t->kind = KIND_QUAT;
     if (strcmp(schema, SCHEMA_QUAT_BUNDLE) == 0) t->kind = KIND_BUNDLE;
@@ -498,12 +516,13 @@ static bool decode_sample(pb_istream_t *stream, const pb_field_t *field, void **
  * publisher's own timestamp, already on the shared capture clock). Decode it
  * by the kind on_topic recorded and feed its orientation(s) to the source. */
 static void on_message(int32_t handle, int64_t capture_ns) {
-    if (handle < 0 || handle >= MAX_TOPICS || topics[handle].kind == KIND_NONE) return;
+    const struct topic *t = topic_for(handle);
+    if (!t || t->kind == KIND_NONE) return;
     int32_t n = visio_event_read_all(payload, sizeof payload);
     if (n < 0) return;
-    struct source *src = &sources[topics[handle].source];
+    struct source *src = &sources[t->source];
     pb_istream_t in = pb_istream_from_buffer(payload, (size_t)n);
-    if (topics[handle].kind == KIND_QUAT) {
+    if (t->kind == KIND_QUAT) {
         /* One Quaternion { double x = 1, y = 2, z = 3, w = 4; } */
         visio_schema_v1_ros_geometry_msgs_Quaternion q =
             visio_schema_v1_ros_geometry_msgs_Quaternion_init_zero;

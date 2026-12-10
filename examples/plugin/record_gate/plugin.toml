@@ -29,7 +29,7 @@ record_switch = true
 
 [resources]
 # The WebAssembly memory the module may grow to, in KiB. This plugin's state
-# is a few small tables and a 2 KiB payload buffer; 256 KiB is ample.
+# is a few small tables and a 4 KiB payload buffer; 256 KiB is ample.
 memory_kb = 256
 # Its /data quota, in KiB. This plugin writes nothing there.
 storage_kb = 4
@@ -44,12 +44,13 @@ storage_kb = 4
 topic = "**/button"
 
 # CaptureState: whether the device is already recording, so a second start
-# is not sent.
+# is not sent. On a rig this also matches every limb's; main.c counts the
+# device as recording while any of them says so ("Whose CaptureState").
 [[subscribe]]
 topic = "**/capture_state"
 
-# IMU orientations, for the worn check. Only the topics that carry one
-# Quaternion per message are used (see "A limitation" in main.c).
+# IMU orientations, for the worn check: one Quaternion per message, or an
+# ImuQuat bundle on a device that bundles them (main.c reads both).
 [[subscribe]]
 topic = "**/imu/*/quat"
 # At most 25 messages a second per IMU reach the plugin; the device drops

@@ -246,17 +246,20 @@ void Host::Impl::Purge(std::initializer_list<std::int32_t> kinds, std::int32_t h
                 queue.end());
 }
 
-void Host::Impl::LogLine(std::int32_t level, std::string line) {
-    const std::int64_t now = backend.MonotonicNs();
-    if (now - log_window_ns >= 1000 * kNsPerMs || now < log_window_ns) {
-        log_window_ns = now;
-        log_lines_in_window = 0;
+bool PerSecond::Fits(std::int64_t now_ns, std::uint64_t amount, std::uint64_t limit) {
+    if (now_ns - start_ns >= 1000 * kNsPerMs || now_ns < start_ns) {
+        start_ns = now_ns;
+        used = 0;
     }
-    if (log_lines_in_window >= limits.log_lines_per_second) {
+    return amount <= limit && used <= limit - amount;
+}
+
+void Host::Impl::LogLine(std::int32_t level, std::string line) {
+    if (!log_lines.Fits(backend.MonotonicNs(), 1, limits.log_lines_per_second)) {
         ++counters.log_lines_dropped;
         return;
     }
-    ++log_lines_in_window;
+    log_lines.Charge(1);
     if (line.size() > kMaxLogLine) line.resize(kMaxLogLine);
     backend.Log(level, line);
 }

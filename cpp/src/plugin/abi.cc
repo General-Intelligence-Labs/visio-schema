@@ -109,10 +109,17 @@ std::int32_t Publish(wasm_exec_env_t env, std::int32_t handle, std::uint32_t dat
     }
     const std::uint8_t* p = h.Mem(data, len);
     if (p == nullptr) return kErrorInvalid;
-    if (capture_ns == 0) capture_ns = h.backend.MonotonicNs();
+    const std::int64_t now = h.backend.MonotonicNs();
+    if (!h.published_messages.Fits(now, 1, h.limits.publish_messages_per_second) ||
+        !h.published_bytes.Fits(now, len, h.limits.publish_bytes_per_second)) {
+        return kErrorLimit;
+    }
+    if (capture_ns == 0) capture_ns = now;
     const std::int32_t rc =
         h.backend.Publish(h.output_ids[static_cast<std::size_t>(handle)], p, len, capture_ns);
     if (rc < 0) return rc;
+    h.published_messages.Charge(1);
+    h.published_bytes.Charge(len);
     ++h.counters.messages_published;
     return kErrorNone;
 }
@@ -120,10 +127,17 @@ std::int32_t Publish(wasm_exec_env_t env, std::int32_t handle, std::uint32_t dat
 std::int32_t Command(wasm_exec_env_t env, std::uint32_t data, std::uint32_t len) {
     Impl& h = *Impl::From(env);
     const std::uint8_t* p = h.Mem(data, len);
-    if (p == nullptr || len == 0 || !ValidWire(p, len)) return kErrorInvalid;
+    if (p == nullptr || len == 0) return kErrorInvalid;
+    // The rate first: it is the cheap check, and a plugin past it may retry.
+    if (!h.commands.Fits(h.backend.MonotonicNs(), 1, h.limits.commands_per_second)) {
+        return kErrorLimit;
+    }
+    if (!ValidWire(p, len)) return kErrorInvalid;
     const std::int32_t id = h.NextRequest();
     const std::int32_t rc = h.backend.Command(static_cast<std::uint32_t>(id), p, len);
-    return rc < 0 ? rc : id;
+    if (rc < 0) return rc;
+    h.commands.Charge(1);
+    return id;
 }
 
 std::int32_t HttpRequestImport(wasm_exec_env_t env, std::uint32_t data, std::uint32_t len) {

@@ -30,6 +30,13 @@ max_timers = 32
 max_open_files = 16
 queue_bytes = 262144
 log_lines_per_second = 20
+# What a plugin's messages and commands may cost the device each second,
+# outside its own CPU budget. Measured on an RV1106 ego during a take: 800
+# messages/s of 1 KiB raised the daemon 26 points of the one core, and
+# each command costs it ~3 ms.
+publish_messages_per_second = 100
+publish_bytes_per_second = 65536
+commands_per_second = 10
 
 # The fast interpreter's speed on this board, so the host can turn exact
 # instruction counts into a CPU estimate. PROVISIONAL until measured.

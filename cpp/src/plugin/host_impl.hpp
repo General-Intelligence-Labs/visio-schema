@@ -33,6 +33,17 @@ NativeTable WasiNatives();
 // Segments of [a-z0-9_]+, '/'-separated: what an output name may be.
 bool ValidOutputName(const std::string& name);
 
+// A fixed one-second window of something limited per second.
+struct PerSecond {
+    std::int64_t start_ns = 0;
+    std::uint64_t used = 0;
+    // Whether `amount` more fits under `limit` in the window `now_ns` falls
+    // in, starting a new window when `now_ns` is past this one. Adds nothing
+    // to `used`: Charge does, once every limit on a call agrees.
+    bool Fits(std::int64_t now_ns, std::uint64_t amount, std::uint64_t limit);
+    void Charge(std::uint64_t amount) { used += amount; }
+};
+
 // Instructions still left in the last call (wamr_meter.c, compiled with WAMR's
 // own configuration so it sees WASMExecEnv as WAMR does).
 extern "C" int visio_wamr_instructions_left(wasm_exec_env_t env);
@@ -114,8 +125,10 @@ struct Host::Impl {
     std::map<std::string, std::int32_t> output_handles;  // name -> handle
     std::vector<std::int32_t> output_ids;                // handle -> backend id
 
-    std::int64_t log_window_ns = 0;
-    std::uint32_t log_lines_in_window = 0;
+    PerSecond log_lines;
+    PerSecond published_messages;
+    PerSecond published_bytes;
+    PerSecond commands;
     std::string stdio_buf[2];  // stdout, stderr: the unfinished line
     int urandom = -1;
 };

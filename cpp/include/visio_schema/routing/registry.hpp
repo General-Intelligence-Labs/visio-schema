@@ -59,6 +59,14 @@ class ChannelRegistry {
                         const std::string& schema = "",
                         const std::string& encoding = kDefaultEncoding,
                         const std::string& schema_encoding = kDefaultEncoding);
+  // Declare own output `c` at `c.id`, an id Alloc() handed out earlier that
+  // Forget() has since freed, instead of allocating a fresh one. Lets an
+  // output that comes back unchanged keep the id its listeners already
+  // learned: a single-source listener refuses a known topic under a new id.
+  // The caller decides the channel is the same one; this guards only the
+  // table. Returns false, changing nothing, if `c.id` was never allocated or
+  // is in use, or if `c.topic` is mapped.
+  bool DeclareAt(const Channel& c);
   std::optional<std::uint32_t> LocalIdFor(const std::string& topic) const;
   std::vector<Channel> OwnChannels() const;
 
@@ -124,6 +132,9 @@ class ChannelRegistry {
   static bool Decode(const std::string& payload, DeviceView* out);
 
  private:
+  // Insert own output `c` at its free id (Declare and DeclareAt).
+  void AddOwn(Channel c);
+
   std::string device_name_;
   std::string equipment_type_;
   std::string firmware_version_;

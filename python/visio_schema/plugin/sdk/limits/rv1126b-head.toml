@@ -33,6 +33,13 @@ max_timers = 64
 max_open_files = 32
 queue_bytes = 1048576
 log_lines_per_second = 50
+# What a plugin's messages and commands may cost the device each second,
+# outside its own CPU budget. Measured on an RV1126B head during a take: 800
+# messages/s of 1 KiB stayed within a few points; 20,000 messages/s of
+# 4 KiB outran the link.
+publish_messages_per_second = 1000
+publish_bytes_per_second = 1048576
+commands_per_second = 50
 
 # The fast interpreter's speed on this board, so the host can turn exact
 # instruction counts into a CPU estimate. PROVISIONAL until measured.

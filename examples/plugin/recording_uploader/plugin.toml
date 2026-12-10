@@ -30,9 +30,10 @@ memory_kb = 512
 # for months should trim its ledger; this example does not.
 storage_kb = 256
 
-# The device's own capture state: uploads pause while it records.
-# "*" is one path segment, so this matches /<device>/capture_state. (On a
-# rig's head it matches each limb's too; see main.c's header.)
+# The device's capture state: uploads pause while it records. "*" is one
+# path segment, so this matches /<device>/capture_state, and on a rig's head
+# each limb's too: main.c counts the device as recording while any of them
+# says so ("Recording comes first" in its header).
 [[subscribe]]
 topic = "*/capture_state"
 

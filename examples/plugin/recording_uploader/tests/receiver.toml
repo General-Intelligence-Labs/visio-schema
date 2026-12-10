@@ -31,6 +31,7 @@
 #   http_first         plain http refused, so https from then on
 #   checksum_mismatch  the store's checksum differs: sent again
 #   pause              a recording starts mid-upload
+#   limb_idle          the same on a rig, a limb reporting idle throughout
 #   delete             sessions deleted once uploaded
 
 description = "every part to a plain receiver, each checked against its ETag"

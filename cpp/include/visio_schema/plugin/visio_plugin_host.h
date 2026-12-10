@@ -49,6 +49,9 @@ typedef struct vph_limits {
     uint32_t max_timers;
     uint32_t max_open_files;
     uint32_t log_lines_per_second;
+    uint32_t publish_messages_per_second;
+    uint32_t publish_bytes_per_second;
+    uint32_t commands_per_second;
     uint64_t queue_bytes;
 } vph_limits;
 

@@ -12,16 +12,20 @@ from __future__ import annotations
 
 import hashlib
 import itertools
+import os
 import queue
 import socket
 import threading
 from collections.abc import Callable, Iterator
 
+from google.protobuf.message import DecodeError
+
 from visio_schema.plugin.runner import topic_matches
 from visio_schema.routing import ChannelRegistry
 from visio_schema.transport import Endpoint, FramedFdEndpoint, serial_endpoint
 from visio_schema.v1.control import command_pb2, command_result_pb2, plugin_pb2
-from visio_schema.wire.control import command_message
+from visio_schema.v1.service.device_info.device_info_pb2 import DeviceInfo
+from visio_schema.wire.control import DEVICE_INFO, command_message
 
 __all__ = ["DEFAULT_TCP_PORT", "DeviceLink", "PluginClient", "PluginCommandError", "open_link"]
 
@@ -110,7 +114,8 @@ class PluginClient:
 
 
 class DeviceLink:
-    """One endpoint to one device: commands out, results and topics in."""
+    """One endpoint to one device, or to a rig's head and the limbs behind
+    it: commands out, results and topics in."""
 
     def __init__(self, endpoint: Endpoint, timeout_s: float = 10.0) -> None:
         self._ep = endpoint
@@ -118,6 +123,8 @@ class DeviceLink:
         self._registry = ChannelRegistry()
         self._ids = itertools.count(1)
         self._lock = threading.Lock()
+        self._announced = threading.Condition(self._lock)
+        self._devices: list[str] = []  # by their first announce
         self._pending: dict[int, queue.Queue] = {}
         self._watchers: list[tuple[str, queue.Queue]] = []
         self._closed = threading.Event()
@@ -125,6 +132,8 @@ class DeviceLink:
 
     def _inbound(self, msg, _ep) -> None:
         message, channel = self._registry.accept(msg)
+        if msg.stream_id == DEVICE_INFO:
+            self._note_device(msg.payload)
         if channel is None:
             return
         if channel.schema_name == _RESULT_SCHEMA:
@@ -139,7 +148,39 @@ class DeviceLink:
             if topic_matches(pattern, channel.topic):
                 q.put((message, channel))
 
+    def _note_device(self, payload: bytes) -> None:
+        try:
+            name = DeviceInfo.FromString(payload).device_name
+        except DecodeError:  # the registry has already logged a malformed announce
+            return
+        with self._announced:
+            if name not in self._devices:
+                self._devices.append(name)
+                self._announced.notify_all()
+
+    def device(self, index: int) -> str:
+        """The ``index``-th device to announce itself on this link, waiting for
+        it up to the link's timeout. On a rig's head the head and each limb
+        announce; on a serial port in no particular order."""
+        with self._announced:
+            if not self._announced.wait_for(lambda: len(self._devices) > index, self._timeout):
+                raise TimeoutError(f"{index} device(s) announced in {self._timeout} s, "
+                                   f"no more: {', '.join(self._devices) or 'none'}")
+            return self._devices[index]
+
     def request(self, cmd: command_pb2.Command) -> command_result_pb2.CommandResult:
+        """Send ``cmd`` once the device it names (any device, when it names
+        none) has announced itself: its answer comes on a channel that
+        announce maps, and an answer on an unmapped channel is dropped."""
+        target = cmd.target_device
+        with self._announced:
+            known = self._announced.wait_for(
+                lambda: target in self._devices if target else bool(self._devices),
+                self._timeout)
+        if not known:
+            who = f"{target} did not announce itself" if target else "no device announced itself"
+            seen = ", ".join(self._devices) or "none"
+            raise TimeoutError(f"{who} within {self._timeout} s (seen: {seen})")
         cmd.command_id = next(self._ids)
         waiter: queue.Queue = queue.Queue(maxsize=1)
         with self._lock:
@@ -172,6 +213,9 @@ class DeviceLink:
 def open_link(serial: str | None = None, tcp: str | None = None) -> DeviceLink:
     """A link over a serial port, or TCP ``host[:port]``."""
     if serial:
+        # The serial reader retries a port it cannot open, silently: a port
+        # this user may not open would read as a device that never answers.
+        os.close(os.open(serial, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK))
         return DeviceLink(serial_endpoint(serial))
     if tcp:
         host, _, port = tcp.partition(":")

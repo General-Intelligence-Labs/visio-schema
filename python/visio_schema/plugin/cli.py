@@ -289,10 +289,30 @@ def _print_state(state: plugin_pb2.PluginState) -> None:
 
 def _device(args: argparse.Namespace) -> int:
     with closing(open_link(serial=args.serial, tcp=args.host)) as link:
-        client = PluginClient(link.request)
         if args.cmd == "logs":
             return _follow_logs(link)
+        client = PluginClient(link.request, args.target or _plugin_host(link))
         return _DEVICE_VERBS[args.cmd](client, args)
+
+
+def _plugin_host(link) -> str:
+    """The device on the link that hosts plugins. Commands are addressed to
+    it: a rig's head relays an unaddressed one to every limb, and a limb's
+    'unsupported' can answer first."""
+    seen: list[str] = []
+    while True:
+        try:
+            name = link.device(len(seen))
+        except TimeoutError:
+            raise _Fail("no device on this link hosts plugins"
+                        + (f" ({', '.join(seen)} do not)" if seen else "")) from None
+        try:
+            PluginClient(link.request, name).state()
+            return name
+        except PluginCommandError as e:
+            if e.error_code != "unsupported":
+                raise
+        seen.append(name)
 
 
 def _status(client: PluginClient, _args) -> int:
@@ -393,6 +413,9 @@ def build_parser() -> argparse.ArgumentParser:
     link = device.add_mutually_exclusive_group(required=True)
     link.add_argument("--serial", metavar="PORT", help="the device's serial port")
     link.add_argument("--host", metavar="HOST[:PORT]", help="the device over TCP")
+    device.add_argument("--target", metavar="DEVICE",
+                        help="the device to manage, by its name (default: the one on the "
+                             "link that hosts plugins)")
     for name, help_ in (("status", "the device's plugin state and settings"),
                         ("remove", "remove the plugin, its /data and settings"),
                         ("enable", "enable the plugin"),

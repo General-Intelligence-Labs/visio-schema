@@ -13,11 +13,14 @@
 # It runs until 1 s after the last input unless `duration_ms` says otherwise.
 # docs/plugin/debugging.md ("Test scenarios") lists every key.
 #
-# This file and the other six cover main.c's decisions one by one:
+# This file and the other nine cover main.c's decisions one by one:
 #   worn               moved recently, start pressed      -> start_recording
+#   worn_bundled       the same, IMU samples bundled      -> start_recording
 #   not_worn           never moved                        -> the not_worn sound
 #   stale              moved, but before the window       -> the not_worn sound
 #   already_recording  recording already                  -> nothing
+#   limb_idle          head recording, a limb idle after  -> nothing
+#   limb_left          a limb's "recording", 4.5 s old    -> start_recording
 #   refused            the device refuses the start       -> the refused sound
 #   stop               the stop button                    -> stop_recording
 #   settings           a different start id               -> it is the one used

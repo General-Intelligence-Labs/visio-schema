@@ -85,6 +85,13 @@ struct Limits {
     std::size_t queue_bytes = 1u << 20;
     // Log lines per second, stdout/stderr included; past it, lines are dropped.
     std::uint32_t log_lines_per_second = 50;
+    // What publish and command may cost the device each second: the bus,
+    // every client and the recording carry what a plugin sends, and none of
+    // that is the plugin's CPU. Past one, the call answers ERROR_LIMIT and
+    // sends nothing; a message larger than publish_bytes_per_second never fits.
+    std::uint32_t publish_messages_per_second = 1000;
+    std::uint32_t publish_bytes_per_second = 1u << 20;
+    std::uint32_t commands_per_second = 50;
 };
 
 // Host directories behind the preopens. /recordings is the backend's.

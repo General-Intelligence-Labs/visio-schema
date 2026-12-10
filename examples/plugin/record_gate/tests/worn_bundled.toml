@@ -1,0 +1,44 @@
+# Scenario: the device bundles its IMU samples, and it is worn, so the
+# start button records.
+#
+# A device configured to bundle publishes an ImuQuat on /<device>/imu/<n>/quat
+# instead of one Quaternion per sample: the same topic, another schema. main.c
+# reads both shapes ("Two shapes of IMU message" in its header), so worn is
+# judged the same way. worn.toml explains the scenario format;
+# docs/plugin/debugging.md lists every key.
+
+description = "worn, IMU bundled: the switch records"
+
+# The same 100 ms turn as worn.toml, in two bundles of three samples. Each
+# sample's time is the message's capture time (at_ms) plus its t_offset_ns.
+# main.c compares each bundle's last sample with the one before it: 0.02 at
+# 1040 ms, then 0.05 at 1100 ms, about 0.06 rad in 60 ms, so 1 rad/s.
+
+[[input.message]]
+at_ms = 1000
+topic = "/head/imu/0/quat"
+schema = "visio_schema.v1.sensor.ImuQuat"
+value = { samples = [
+  { t_offset_ns = 0, orientation = { z = 0.00, w = 1.0 } },
+  { t_offset_ns = 20000000, orientation = { z = 0.01, w = 1.0 } },
+  { t_offset_ns = 40000000, orientation = { z = 0.02, w = 1.0 } },
+] }
+
+[[input.message]]
+at_ms = 1060
+topic = "/head/imu/0/quat"
+schema = "visio_schema.v1.sensor.ImuQuat"
+value = { samples = [
+  { t_offset_ns = 0, orientation = { z = 0.03, w = 1.0 } },
+  { t_offset_ns = 20000000, orientation = { z = 0.04, w = 1.0 } },
+  { t_offset_ns = 40000000, orientation = { z = 0.05, w = 1.0 } },
+] }
+
+# The switch closes 0.9 s after the last movement.
+[[input.button]]
+at_ms = 2000
+id = "recording_start"
+
+[expect]
+commands = ["start_recording"]
+sounds = []

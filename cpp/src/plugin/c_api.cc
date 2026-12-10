@@ -184,6 +184,9 @@ vph_host* vph_create(const vph_backend* backend, const vph_manifest* manifest,
     l.max_timers = limits->max_timers;
     l.max_open_files = limits->max_open_files;
     l.log_lines_per_second = limits->log_lines_per_second;
+    l.publish_messages_per_second = limits->publish_messages_per_second;
+    l.publish_bytes_per_second = limits->publish_bytes_per_second;
+    l.commands_per_second = limits->commands_per_second;
     l.queue_bytes = static_cast<std::size_t>(limits->queue_bytes);
     Directories d;
     d.data = data_dir;

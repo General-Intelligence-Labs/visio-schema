@@ -65,6 +65,11 @@ plugin's memory at all.
 Rules:
 
 - A topic's `EVENT_TOPIC` comes before its first `EVENT_MESSAGE`.
+- A topic handle is the device's own id for the topic (the bus's stream id:
+  16 and up, and on a rig's head often past 64). Keep a table of the handles
+  you follow and look each one up; never index an array with it. The
+  `visio-plugin test` runner hands out handles from 1000 so that mistake fails
+  in your tests.
 - An HTTP request gives `HEAD`, then `BODY`s, then `DONE`, which is always the
   last event for its id. A request that fails before a response gives `DONE`
   alone. `http_cancel` ends an id silently: no further events.
@@ -90,8 +95,8 @@ never a trap.
 |---|---|---|---|
 | `event_read` | `int32_t visio_event_read(uint32_t offset, void *buf, uint32_t len)` | bytes copied; fewer at the end, 0 past it | `INVALID` outside `visio_event` |
 | `output` | `int32_t visio_output(const char *name, uint32_t name_len, const char *schema, uint32_t schema_len)` | topic handle; the same name gives the same handle | `PERMISSION` no manifest output matches; `LIMIT` past the board's output count; `INVALID` a bad name |
-| `publish` | `int32_t visio_publish(int32_t handle, const void *data, uint32_t len, int64_t capture_ns)` | 0 | `INVALID` unknown handle |
-| `command` | `int32_t visio_command(const void *command, uint32_t len)` | request id | `INVALID` not a `control.Command`; `LIMIT` too many await their answer |
+| `publish` | `int32_t visio_publish(int32_t handle, const void *data, uint32_t len, int64_t capture_ns)` | 0 | `INVALID` unknown handle; `LIMIT` past the board's messages or bytes per second; `BUSY` the device is not taking messages as fast as they are sent |
+| `command` | `int32_t visio_command(const void *command, uint32_t len)` | request id | `INVALID` not a `control.Command`; `LIMIT` past the board's commands per second, or too many await their answer; `BUSY` the device is not taking them as fast as they are sent |
 | `http_request` | `int32_t visio_http_request(const void *request, uint32_t len)` | request id | `PERMISSION` the manifest has no `network`; `LIMIT` too many in flight; `INVALID` a bad request or fd; `BUSY` a revoked file |
 | `http_cancel` | `int32_t visio_http_cancel(int32_t id)` | 0 | `INVALID` unknown id |
 | `digest` | `int32_t visio_digest(const void *request, uint32_t len)` | request id | `INVALID`; `LIMIT`; `BUSY` a revoked file |
@@ -101,7 +106,11 @@ never a trap.
 | `play_sound` | `int32_t visio_play_sound(const char *name, uint32_t len)` | 0 | `INVALID` not one of the package's sounds; `LIMIT` too many wait to play; `UNSUPPORTED` no speaker |
 
 - `publish`'s `capture_ns` is the capture time of the input the data came
-  from, so derived data lines up with its sensor; 0 means now.
+  from, so derived data lines up with its sensor; 0 means now. What a plugin
+  publishes costs the device outside the plugin's CPU budget (every client and
+  the recording carry it), so each board allows so many messages and bytes a
+  second ([`limits.md`](limits.md)); a refused message is not sent, and a
+  message larger than the bytes per second never fits.
 - `command` takes any command the phone app may send, with the same refusals.
   The runtime fills `command_id`, and `target_device` with its own device when
   empty. The device's answer, refusal included, is the `CommandResult`.
@@ -124,7 +133,7 @@ The SDK adds conveniences over these: `visio_event_read_all`, `visio_output_str`
 | −2 | `ERROR_LIMIT` | A limit is reached: retry later or ask for less |
 | −3 | `ERROR_INVALID` | A malformed argument or an unknown handle |
 | −4 | `ERROR_OFFLINE` | No network |
-| −5 | `ERROR_BUSY` | The device refuses it for now, e.g. a recording file revoked when a take started |
+| −5 | `ERROR_BUSY` | The device refuses it for now: a recording file revoked when a take started, or a publish or command the device has not caught up with |
 | −6 | `ERROR_UNSUPPORTED` | This device lacks a required feature or a speaker |
 | −7 | `ERROR_TIMEOUT` | The request's timeout passed |
 | −8 | `ERROR_NETWORK` | Connection, TLS or protocol failure; see the message |
