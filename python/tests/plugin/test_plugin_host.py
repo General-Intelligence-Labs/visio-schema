@@ -352,6 +352,54 @@ def test_the_host_refuses_incomplete_limits(host_lib) -> None:
                      "/nonexistent")
 
 
+# ---- the package rules' C API: answers longer than a first guess, and errors ---------------
+
+def _many_bad_outputs(n: int):
+    from visio_schema.v1.plugin import manifest_pb2
+
+    m = manifest_pb2.PluginManifest(id="com.example.many", name="Many", version="1.0.0")
+    m.resources.memory_kb = 256
+    for i in range(n):
+        m.outputs.add(topic=f"Bad/{i:03}", schema_name="foxglove.Log")
+    sentences = [f"output 'Bad/{i:03}': segments of [a-z0-9_] or '*', at most 64 characters"
+                 for i in range(n)]
+    return m, sentences
+
+
+def test_a_problem_list_past_the_first_buffer_comes_back_whole(host_lib) -> None:
+    from visio_schema.plugin.package import pack
+
+    m, sentences = _many_bad_outputs(150)
+    assert sum(len(f"{hostlib.INVALID_PACKAGE}\t{s}\n") for s in sentences) > 4096
+    assert hostlib.manifest_problems(m.SerializeToString()) == sentences
+    assert hostlib.package_problems(pack(m, b"\0asm\x01\0\0\0", {})) == [
+        (hostlib.INVALID_PACKAGE, s) for s in sentences]
+
+
+def test_the_c_apis_errors_raise_with_its_text(host_lib) -> None:
+    from visio_schema.plugin.package import pack
+
+    m, _ = _many_bad_outputs(0)
+    package = pack(m, b"\0asm\x01\0\0\0", {})
+    with pytest.raises(ValueError, match=r"^the manifest cannot be decoded$"):
+        hostlib.manifest_problems(b"\xff")
+    with pytest.raises(ValueError, match=r"^the limits cannot be decoded$"):
+        hostlib.package_problems(package, b"\xff")
+    with pytest.raises(ValueError, match=r"^the limits cannot be decoded$"):
+        hostlib.package_verdict(package, b"\xff")
+    with pytest.raises(ValueError, match=r"^line 1: x$"):
+        hostlib.parse_profile("x")
+    with pytest.raises(ValueError, match=r"."):
+        hostlib.module_imports(b"not a module")
+
+
+def test_a_sound_name_is_judged_by_the_devices_sentence(host_lib) -> None:
+    assert hostlib.sound_name_problems("ready_2") == []
+    assert hostlib.sound_name_problems("Beep") == [
+        "sound 'Beep': [a-z0-9_], at most 32 characters"]
+    assert hostlib.sound_name_problems("a" * 33) != []
+
+
 def test_a_foreign_import_is_refused(make_plugin) -> None:
     project, module = make_plugin("""
 #include "visio_plugin.h"
@@ -360,6 +408,7 @@ int32_t visio_init(void) { return evil(); }
 """ + _NOOP_EVENT)
     problems = build.module_problems(module, 256, hostlib.import_allowed)
     assert problems == ["imports the runtime does not provide: env.evil"]
+    assert "env.evil" in hostlib.module_imports(module)  # as the core's loader sees it
     r = Runner(module, project.manifest, EGO)
     assert not r.start() and "env.evil" in r.host.last_error
 

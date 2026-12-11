@@ -21,7 +21,10 @@ same bytes.
 ## What a device checks at install
 
 The same checks `visio-plugin build` runs, so a package that built is not
-refused for these:
+refused for these. They have one implementation (`cpp/src/plugin/package/`),
+which the device runs and the SDK runs through `libvisio_plugin_host`; a client
+that checks a package before sending it is held to the same verdicts by
+`tests/golden/plugin_package_vectors.txt`.
 
 - the format, and the manifest's rules;
 - `abi_version` is one the device runs, and it knows every `required_features`;
@@ -31,8 +34,8 @@ refused for these:
   `visio_event`, importing nothing the runtime does not provide, its starting
   memory within `memory_kb`;
 - every sound is a WAV of the format below;
-- every output's schema is a visio-schema or foxglove type, or is in
-  `descriptors`.
+- `descriptors` decode as a whole, and every output's schema is a
+  visio-schema or foxglove type, or is in them.
 
 ## Custom schemas
 

@@ -7,6 +7,7 @@
 #include <cstring>
 
 #include "pb_wire.hpp"
+#include "visio_schema/wire/codec/crc64.hpp"
 
 namespace visio_schema {
 namespace plugin {
@@ -221,7 +222,16 @@ class Md5 : public BlockHash<Md5> {
     std::uint32_t s_[4] = {0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476};
 };
 
-// Reflected CRCs (init all ones, final xor all ones), eight bytes a step:
+// A CRC's value as the stores send it: big-endian, most significant byte first.
+template <typename T>
+std::string BigEndian(T v) {
+    std::string out(sizeof(T), '\0');
+    for (std::size_t i = 0; i < sizeof(T); ++i)
+        out[i] = static_cast<char>(v >> (8 * (sizeof(T) - 1 - i)));
+    return out;
+}
+
+// Reflected CRC-32s (init all ones, final xor all ones), eight bytes a step:
 // slicing-by-8, over tables built once per polynomial. T is the CRC's width.
 template <typename T, T kPoly>
 class Crc : public Digester {
@@ -240,13 +250,7 @@ class Crc : public Digester {
         for (; len; ++p, --len) c = t[0][(c ^ *p) & 0xff] ^ (c >> 8);
         crc_ = c;
     }
-    std::string Final() override {
-        const T v = static_cast<T>(~crc_);
-        std::string out(sizeof(T), '\0');
-        for (std::size_t i = 0; i < sizeof(T); ++i)
-            out[i] = static_cast<char>(v >> (8 * (sizeof(T) - 1 - i)));
-        return out;
-    }
+    std::string Final() override { return BigEndian(static_cast<T>(~crc_)); }
 
  private:
     // t[0] is the byte-at-a-time table; t[k] advances a byte's CRC k more
@@ -273,6 +277,19 @@ class Crc : public Digester {
     T crc_ = static_cast<T>(~T(0));
 };
 
+// CRC-64/XZ is the firmware's upload checksum too; both run the one
+// implementation, so a digest a plugin asks for is the sum the device checks.
+class Crc64Ecma : public Digester {
+ public:
+    void Update(const void* data, std::size_t len) override {
+        crc_ = wire::Crc64EcmaUpdate(crc_, data, len);
+    }
+    std::string Final() override { return BigEndian(crc_); }
+
+ private:
+    std::uint64_t crc_ = 0;
+};
+
 }  // namespace
 
 std::unique_ptr<Digester> Digester::Create(std::int32_t algorithm) {
@@ -281,8 +298,7 @@ std::unique_ptr<Digester> Digester::Create(std::int32_t algorithm) {
         case kDigestMd5: return std::unique_ptr<Digester>(new Md5());
         case kDigestCrc32: return std::unique_ptr<Digester>(new Crc<std::uint32_t, 0xEDB88320u>());
         case kDigestCrc32c: return std::unique_ptr<Digester>(new Crc<std::uint32_t, 0x82F63B78u>());
-        case kDigestCrc64Ecma:
-            return std::unique_ptr<Digester>(new Crc<std::uint64_t, 0xC96C5795D7870F42ull>());
+        case kDigestCrc64Ecma: return std::unique_ptr<Digester>(new Crc64Ecma());
         default: return nullptr;
     }
 }

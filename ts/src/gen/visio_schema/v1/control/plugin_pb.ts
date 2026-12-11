@@ -22,6 +22,11 @@ export const file_visio_schema_v1_control_plugin: GenFile = /*@__PURE__*/
 
 /**
  * A device holds at most one plugin and accepts one transfer at a time.
+ * A transfer belongs to the link whose BEGIN or WRITE was last accepted. For
+ * 5 s after that, another link's BEGIN or CANCEL is refused with error_code
+ * "busy"; later, the transfer is abandoned and any link may replace or
+ * discard it. A WRITE at the expected offset takes the transfer over, so a
+ * client can resume on a new link.
  *
  * Install: BEGIN, then WRITEs covering the package in order, then COMMIT.
  * COMMIT verifies the digest, validates the package against PluginLimits and
@@ -34,9 +39,10 @@ export const file_visio_schema_v1_control_plugin: GenFile = /*@__PURE__*/
  * caller continues at PluginState.staged_bytes once the device is idle.
  * DISABLE, CANCEL, CONFIGURE and DESCRIBE are accepted at any time.
  *
- * Other error codes: "unsupported" (no plugin support), "no_transfer",
- * "bad_offset", "digest_mismatch", "invalid_package", "abi_unsupported",
- * "exceeds_limits", "no_plugin", "unknown_setting".
+ * Other error codes: "busy" (another link's transfer), "unsupported" (no
+ * plugin support), "no_transfer", "bad_offset", "digest_mismatch",
+ * "invalid_package", "abi_unsupported", "exceeds_limits", "no_plugin",
+ * "unknown_setting".
  *
  * BEGIN, WRITE and CANCEL answer with an acknowledgement only. COMMIT, REMOVE,
  * ENABLE, DISABLE and CONFIGURE return a fresh DeviceState; DESCRIBE returns

@@ -47,5 +47,11 @@ message NoticePackCommand {
   // REMOVE removes only a downloaded language. Never deletes built-ins.
   // At most five languages total; replacing one uses its existing slot.
   // Mutations are refused while recording; callers may continue after idle.
+  // A transfer belongs to the link whose BEGIN or WRITE was last accepted. For
+  // 5 s after that, another link's BEGIN or CANCEL is refused with error_code
+  // "busy"; later, the transfer is abandoned and any link may replace or
+  // discard it. A WRITE at the expected offset takes the transfer over, so a
+  // client can resume on a new link. Older firmware refuses every BEGIN while
+  // a transfer is staged and accepts CANCEL from any link.
   // BEGIN/WRITE/CANCEL acknowledge only; COMMIT/REMOVE return fresh DeviceState.
 }

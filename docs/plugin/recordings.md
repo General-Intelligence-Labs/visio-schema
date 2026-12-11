@@ -30,7 +30,7 @@ show: upload state, labels, the damaged flag.
 
 | errno | When |
 |---|---|
-| `EBUSY` | A recording holds the card (where pulls yield to it), the file is still being written, the session is recording or uploading, a format or re-arm owns the card, or the file was revoked. Retry later |
+| `EBUSY` | A recording holds the card (where pulls yield to it), the file is still being written, SD maintenance has not finished with the part, the session is recording or uploading, a format or re-arm owns the card, or the file was revoked. Retry later |
 | `EACCES` | Deleting a protected session (encrypted parts, diagnostic files) |
 | `ENOENT` | No such session or file |
 | `ENODEV` | No card |

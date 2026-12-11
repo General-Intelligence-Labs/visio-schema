@@ -26,6 +26,7 @@ from visio_schema.transport import Endpoint, FramedFdEndpoint, serial_endpoint
 from visio_schema.v1.control import command_pb2, command_result_pb2, plugin_pb2
 from visio_schema.v1.service.device_info.device_info_pb2 import DeviceInfo
 from visio_schema.wire.control import DEVICE_INFO, command_message
+from visio_schema.wire.nanopb_bounds import NANOPB_MAX_COUNT, NANOPB_MAX_SIZE
 
 __all__ = ["DEFAULT_TCP_PORT", "DeviceLink", "PluginClient", "PluginCommandError", "open_link"]
 
@@ -33,8 +34,10 @@ __all__ = ["DEFAULT_TCP_PORT", "DeviceLink", "PluginClient", "PluginCommandError
 # imported, as visio_schema.display pulls in the viewer).
 DEFAULT_TCP_PORT = 50001
 _RESULT_SCHEMA = "visio_schema.v1.control.CommandResult"
-_MAX_CHUNK = 4096
-_MAX_SETTINGS = 8  # per CONFIGURE
+# The device's decode buffers (proto/nanopb.options): a larger chunk or more
+# settings per CONFIGURE fails pb_decode and the whole command is dropped.
+_MAX_CHUNK = NANOPB_MAX_SIZE["visio_schema.v1.control.PluginCommand.data"]
+_MAX_SETTINGS = NANOPB_MAX_COUNT["visio_schema.v1.control.PluginSettings.entries"]
 
 Action = plugin_pb2.PluginCommand
 

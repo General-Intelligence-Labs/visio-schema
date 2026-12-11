@@ -5,17 +5,17 @@
 ``[measured]`` the board's interpreter speed. The SDK checks every plugin
 against every profile (or those ``[build] profiles`` names); a device runs the
 profile of its class and reports its ``[limits]`` as ``PluginState.limits``.
+
+The files are read by the device's own reader (visio_schema/plugin/profile.hpp,
+through the host core library), so a profile the SDK takes is one a device
+takes, and a limit added to the files is added in one place.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
 
-try:
-    import tomllib
-except ModuleNotFoundError:  # Python 3.10
-    import tomli as tomllib
-
+from visio_schema.plugin import host as hostlib
 from visio_schema.v1.control import plugin_pb2
 
 __all__ = ["LIMITS_DIR", "Profile", "load_profiles"]
@@ -28,23 +28,22 @@ class Profile:
     name: str
     description: str
     limits: plugin_pb2.PluginLimits
-    #: visio_schema/plugin/host.hpp Limits, by field name.
+    #: The host core's Limits on this board (visio_schema/plugin/host.hpp), by
+    #: field name: ``[runtime]`` plus the two ``[limits]`` the core applies.
     runtime: dict
     instructions_per_ms: int
 
 
 def _load(path: Path) -> Profile:
-    doc = tomllib.loads(path.read_text())
-    limits = plugin_pb2.PluginLimits()
-    for key, value in doc["limits"].items():
-        field = getattr(limits, key)
-        if isinstance(value, list):
-            field.extend(value)
-        else:
-            setattr(limits, key, value)
-    return Profile(name=doc["name"], description=doc.get("description", ""), limits=limits,
-                   runtime=dict(doc["runtime"]),
-                   instructions_per_ms=int(doc["measured"]["instructions_per_ms"]))
+    try:
+        p = hostlib.parse_profile(path.read_text())
+    except ValueError as e:
+        raise ValueError(f"{path}: {e}") from None
+    if p.name != path.stem:
+        raise ValueError(f"{path}: names profile {p.name}")
+    return Profile(name=p.name, description=p.description,
+                   limits=plugin_pb2.PluginLimits.FromString(p.limits), runtime=p.runtime,
+                   instructions_per_ms=p.instructions_per_ms)
 
 
 def load_profiles(names: list[str] | None = None, directory: Path = LIMITS_DIR) -> list[Profile]:

@@ -23,8 +23,8 @@ extern "C" {
 #define VPH_API
 #endif
 
-/* Bumped when any struct below changes. */
-#define VPH_API_VERSION 1
+/* Bumped when any struct below changes, or a function is added. */
+#define VPH_API_VERSION 2
 
 typedef struct vph_host vph_host;
 
@@ -145,6 +145,63 @@ VPH_API void vph_counters_get(const vph_host *host, vph_counters *out);
  * NUL, or -1 with the error in `buf`. */
 VPH_API long vph_module_imports(const uint8_t *module, size_t len, char *buf, size_t cap);
 VPH_API int vph_import_allowed(const char *module_dot_name);
+
+/* ---- Digests (visio_schema/plugin/digest.hpp) -----------------------------
+ * A DigestAlgorithm (plugin/abi.proto) as the device computes it, for the
+ * SDK's emulated HTTP stack to answer body_digests with. */
+typedef struct vph_digest vph_digest;
+/* Null for an algorithm the core does not compute. */
+VPH_API vph_digest *vph_digest_new(int32_t algorithm);
+/* Ignored once the digest is final. */
+VPH_API void vph_digest_update(vph_digest *digest, const uint8_t *data, size_t len);
+/* Makes the digest final; its value big-endian, as the stores print it.
+ * Returns its size; writes it only when `cap` holds it. */
+VPH_API long vph_digest_final(vph_digest *digest, uint8_t *buf, size_t cap);
+VPH_API void vph_digest_free(vph_digest *digest);
+
+/* ---- The package rules (visio_schema/plugin/package.hpp) ------------------
+ * The checks a device runs at install, for the SDK to run at build. Each
+ * writes its answer into `buf` (truncated to `cap`, NUL-terminated) and
+ * returns the length needed without the NUL, or -1 with the error in `buf`.
+ *
+ * A problem list is one line per problem, "<error code>\t<sentence>\n",
+ * where the code is the one a device refuses the package with
+ * (invalid_package, abi_unsupported, exceeds_limits); empty when there are
+ * none. A sentence holds no control character. */
+
+/* An encoded PluginManifest's problems (all invalid_package). -1 when it does
+ * not decode. */
+VPH_API long vph_manifest_problems(const uint8_t *manifest, size_t len, char *buf, size_t cap);
+/* An encoded PluginPackage's problems against an encoded PluginLimits, or
+ * against none (the invalid_package rules only) when `limits` is NULL. A
+ * package that cannot be walked is one invalid_package problem. -1 when the
+ * limits do not decode. */
+VPH_API long vph_package_problems(const uint8_t *package, size_t len, const uint8_t *limits,
+                                  size_t limits_len, char *buf, size_t cap);
+/* What a device reporting `limits` answers at install: "" when it takes the
+ * package, else "<error code>\t<message>". -1 when the limits do not
+ * decode. */
+VPH_API long vph_package_verdict(const uint8_t *package, size_t len, const uint8_t *limits,
+                                 size_t limits_len, char *buf, size_t cap);
+/* The problem list of a sound's `name` alone ([a-z0-9_], at most 32
+ * characters): empty when it may name one. -1 when `name` is NULL. */
+VPH_API long vph_sound_name_problems(const char *name, char *buf, size_t cap);
+
+/* ---- Limit profiles (visio_schema/plugin/profile.hpp) --------------------- */
+typedef struct vph_profile vph_profile;
+/* A profile's TOML text, parsed. Null with the reason in `error` (truncated
+ * to `cap`, NUL-terminated). */
+VPH_API vph_profile *vph_profile_parse(const char *text, char *error, size_t cap);
+VPH_API void vph_profile_free(vph_profile *profile);
+VPH_API const char *vph_profile_name(const vph_profile *profile);
+VPH_API const char *vph_profile_description(const vph_profile *profile);
+/* [limits] as an encoded PluginLimits. Returns its size; writes it only when
+ * `cap` holds it. */
+VPH_API long vph_profile_limits(const vph_profile *profile, uint8_t *buf, size_t cap);
+/* The host core's limits on this board: [runtime], max_http_in_flight and
+ * max_output_topics. */
+VPH_API void vph_profile_runtime(const vph_profile *profile, vph_limits *out);
+VPH_API uint32_t vph_profile_instructions_per_ms(const vph_profile *profile);
 
 #ifdef __cplusplus
 }

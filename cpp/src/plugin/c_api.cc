@@ -1,15 +1,18 @@
 // c_api.cc - visio_plugin_host.h over Host.
 #include <cerrno>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
+#include "c_limits.hpp"
 #include "visio_schema/plugin/digest.hpp"
 #include "visio_schema/plugin/host.hpp"
 #include "visio_schema/plugin/visio_plugin_host.h"
 
 using visio_schema::plugin::Backend;
 using visio_schema::plugin::Counters;
+using visio_schema::plugin::Digester;
 using visio_schema::plugin::DigestRequest;
 using visio_schema::plugin::Directories;
 using visio_schema::plugin::Host;
@@ -21,6 +24,12 @@ using visio_schema::plugin::Segment;
 
 struct vph_entries {
     std::vector<RecordingEntry>* out;
+};
+
+struct vph_digest {
+    std::unique_ptr<Digester> digester;
+    bool final = false;
+    std::string value;  // once final
 };
 
 namespace {
@@ -175,23 +184,11 @@ vph_host* vph_create(const vph_backend* backend, const vph_manifest* manifest,
     m.memory_kb = manifest->memory_kb;
     m.storage_kb = manifest->storage_kb;
     m.sounds = Strings(manifest->sounds, manifest->sound_count);
-    Limits l;
-    l.stack_kb = limits->stack_kb;
-    l.instructions_per_call = limits->instructions_per_call;
-    l.max_http_in_flight = limits->max_http_in_flight;
-    l.max_digests_in_flight = limits->max_digests_in_flight;
-    l.max_output_topics = limits->max_output_topics;
-    l.max_timers = limits->max_timers;
-    l.max_open_files = limits->max_open_files;
-    l.log_lines_per_second = limits->log_lines_per_second;
-    l.publish_messages_per_second = limits->publish_messages_per_second;
-    l.publish_bytes_per_second = limits->publish_bytes_per_second;
-    l.commands_per_second = limits->commands_per_second;
-    l.queue_bytes = static_cast<std::size_t>(limits->queue_bytes);
     Directories d;
     d.data = data_dir;
     d.config = config_dir;
-    return new vph_host(*backend, std::move(m), l, std::move(d));
+    return new vph_host(*backend, std::move(m), visio_schema::plugin::LimitsFromC(*limits),
+                        std::move(d));
 }
 
 void vph_destroy(vph_host* host) { delete host; }
@@ -259,5 +256,29 @@ long vph_module_imports(const uint8_t* module, size_t len, char* buf, size_t cap
 int vph_import_allowed(const char* module_dot_name) {
     return module_dot_name != nullptr && Host::ImportAllowed(module_dot_name) ? 1 : 0;
 }
+
+vph_digest* vph_digest_new(int32_t algorithm) {
+    std::unique_ptr<Digester> d = Digester::Create(algorithm);
+    if (!d) return nullptr;
+    auto* out = new vph_digest;
+    out->digester = std::move(d);
+    return out;
+}
+
+void vph_digest_update(vph_digest* digest, const uint8_t* data, size_t len) {
+    if (!digest->final) digest->digester->Update(data, len);
+}
+
+long vph_digest_final(vph_digest* digest, uint8_t* buf, size_t cap) {
+    if (!digest->final) {
+        digest->value = digest->digester->Final();
+        digest->final = true;
+    }
+    const std::string& v = digest->value;
+    if (buf != nullptr && cap >= v.size()) std::memcpy(buf, v.data(), v.size());
+    return static_cast<long>(v.size());
+}
+
+void vph_digest_free(vph_digest* digest) { delete digest; }
 
 }  // extern "C"

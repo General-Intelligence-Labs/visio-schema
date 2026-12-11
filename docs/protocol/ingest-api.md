@@ -720,11 +720,11 @@ Each upload run (§3.2) gets a new `run_id`, and each report in a run a higher
 | `run_seconds` | Seconds since this run started, from the rig's monotonic clock. Never its wall clock: times in a report are relative to the run, so a rig with no clock reports them correctly. |
 | `uptime_seconds` | Seconds since the rig booted. A smaller value than in an earlier report means it restarted. |
 | `state` | `uploading` (sending a file, or calling your service), `waiting` (something is left, but nothing is being sent: see `reason`), or `idle` (caught up). |
-| `reason` | Why it is waiting, else `null`: `backoff` (waiting to retry after a failure), `wifi` (no network), `recording` (a recording started; sent once the recording stops), `viewer` (paused while a phone views the live stream), `quota` (`507`), `credentials` (`401`/`403` from your service, or the bucket refused the credentials), `server` (your service answered `5xx` or did not answer), `other`. |
+| `reason` | Why it is waiting, else `null`: `backoff` (waiting to retry after a failure), `wifi` (no network), `recording` (a recording started; sent once the recording stops), `viewer` (an upload paused while a phone viewed the live stream: current rigs no longer send it, since a viewer neither pauses nor slows an upload, but keep accepting it from older ones), `quota` (`507`), `credentials` (`401`/`403` from your service, or the bucket refused the credentials), `server` (your service answered `5xx` or did not answer), `other`. |
 | `progress` | `*_done`: what this run has finished, counting a file once it has landed. `*_left`: what is still on the card and not committed, including the file in flight. `current`: the file being sent or to be retried next (`sent_bytes` is how far the latest attempt got), or `null`. `bytes_per_second`: the recent sending rate, `0` when not sending. |
-| `attempts` | Since the run started: `failed` (an attempt that ended in an error) and `interrupted` (cut short by the rig itself, for a recording, a viewer or loss of Wi-Fi). |
+| `attempts` | Since the run started: `failed` (an attempt that ended in an error) and `interrupted` (cut short by the rig itself, for a recording or loss of Wi-Fi). |
 | `network` | The Wi-Fi link: `rssi_dbm` and `link_mbps`, either `null` when unknown. `null` when the rig cannot read them. |
-| `viewers` | Phones viewing the live stream now. Uploads slow down, or pause, while a phone is watching. |
+| `viewers` | Whether a phone is using the rig's radio now, viewing the live stream or downloading a recording: `1` if so, else `0`. Uploads are neither slowed nor paused for it, but they share the radio with it, so it can explain a low `bytes_per_second`. |
 | `events` | The run's last 32 failures and interruptions, oldest first (below). Empty when nothing has gone wrong. |
 
 Each event:
@@ -875,7 +875,7 @@ into your bucket; it writes only recordings and their `session.json`.
 
 **A rig's backlog isn't going down. How do I find out why?**
 Implement `report` (§4.7). Its `state` and `reason` say whether the rig is
-sending, waiting for Wi-Fi, paused for a recording or a viewer, or backing off
+sending, waiting for Wi-Fi, paused for a recording, or backing off
 after failures; its `events` give each failed attempt, with how far it got and
 the error. Repeated `connection_closed` or `tls` failures part-way into large
 files point at the network between the rig and your bucket, not at your

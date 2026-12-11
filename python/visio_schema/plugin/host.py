@@ -5,6 +5,11 @@ API (``visio_schema/plugin/visio_plugin_host.h``). A :class:`Backend` supplies
 everything outside the plugin; :mod:`visio_schema.plugin.runner` has the
 emulated one the SDK tests with.
 
+The library also carries the package rules and the limit profile reader the
+device runs (cpp/src/plugin/package/): :func:`manifest_problems`,
+:func:`package_problems`, :func:`package_verdict` and :func:`parse_profile`
+are those, so the SDK checks a plugin with the device's own code.
+
 The library is found at ``$VISIO_PLUGIN_HOST_LIB``, next to this module (a
 wheel), or in a checkout's ``cpp/build/plugin-host`` (``make plugin-host``).
 """
@@ -30,26 +35,42 @@ from ctypes import (
 )
 from functools import cache
 from pathlib import Path
-from typing import Protocol
+from typing import NamedTuple, Protocol
 
 from visio_schema.v1.plugin import manifest_pb2
 
 __all__ = [
+    "ABI_UNSUPPORTED",
+    "EXCEEDS_LIMITS",
+    "INVALID_PACKAGE",
     "LIMIT_FIELDS",
     "STATE_NEW",
     "STATE_RUNNING",
     "STATE_STOPPED",
     "Backend",
+    "Digest",
     "Host",
     "HostLibraryError",
+    "ParsedProfile",
     "abi_versions",
     "import_allowed",
     "library",
+    "manifest_problems",
     "module_imports",
+    "package_problems",
+    "package_verdict",
+    "parse_profile",
+    "sound_name_problems",
 ]
 
-API_VERSION = 1
+API_VERSION = 2
 STATE_NEW, STATE_RUNNING, STATE_STOPPED = 0, 1, 2
+#: The error codes a device refuses a package with, as the problem lists and
+#: verdicts below carry them (package.hpp's kInvalidPackage, kAbiUnsupported,
+#: kExceedsLimits; docs/protocol/plugins.md section 3).
+INVALID_PACKAGE = "invalid_package"
+ABI_UNSUPPORTED = "abi_unsupported"
+EXCEEDS_LIMITS = "exceeds_limits"
 _HERE = Path(__file__).resolve().parent
 _LIB = "libvisio_plugin_host" + (".dylib" if sys.platform == "darwin" else ".so")
 
@@ -156,6 +177,23 @@ def library() -> ctypes.CDLL:
         "vph_import_allowed": (c_int, [c_char_p]),
         "vph_abi_versions": (c_size_t, [POINTER(c_uint32), c_size_t]),
         "vph_entries_add": (None, [c_void_p, POINTER(_Entry)]),
+        "vph_manifest_problems": (c_long, [c_char_p, c_size_t, c_char_p, c_size_t]),
+        "vph_package_problems": (c_long, [c_char_p, c_size_t, c_char_p, c_size_t, c_char_p,
+                                          c_size_t]),
+        "vph_package_verdict": (c_long, [c_char_p, c_size_t, c_char_p, c_size_t, c_char_p,
+                                         c_size_t]),
+        "vph_sound_name_problems": (c_long, [c_char_p, c_char_p, c_size_t]),
+        "vph_digest_new": (c_void_p, [c_int32]),
+        "vph_digest_update": (None, [c_void_p, c_char_p, c_size_t]),
+        "vph_digest_final": (c_long, [c_void_p, c_char_p, c_size_t]),
+        "vph_digest_free": (None, [c_void_p]),
+        "vph_profile_parse": (c_void_p, [c_char_p, c_char_p, c_size_t]),
+        "vph_profile_free": (None, [c_void_p]),
+        "vph_profile_name": (c_char_p, [c_void_p]),
+        "vph_profile_description": (c_char_p, [c_void_p]),
+        "vph_profile_limits": (c_long, [c_void_p, c_char_p, c_size_t]),
+        "vph_profile_runtime": (None, [c_void_p, POINTER(_Limits)]),
+        "vph_profile_instructions_per_ms": (c_uint32, [c_void_p]),
     }
     for name, (res, args) in sig.items():
         fn = getattr(lib, name)
@@ -169,19 +207,125 @@ def import_allowed(name: str) -> bool:
 
 
 def module_imports(module: bytes) -> list[str]:
-    """``module.name`` of each import, as the core's loader sees them."""
-    lib = library()
-    buf = ctypes.create_string_buffer(65536)
-    n = lib.vph_module_imports(module, len(module), buf, len(buf))
-    if n < 0:
-        raise ValueError(buf.value.decode())
-    return buf.value.decode().split("\n")[:-1]
+    """``module.name`` of each import, as the core's loader sees them. A
+    module it cannot load raises ValueError."""
+    return _answer("vph_module_imports", module, len(module)).split("\n")[:-1]
 
 
 def abi_versions() -> list[int]:
     out = (c_uint32 * 16)()
     n = library().vph_abi_versions(out, 16)
     return list(out[:min(n, 16)])
+
+
+# ---- the package rules and limit profiles ------------------------------------------------
+
+def _answer(name: str, *args) -> str:
+    """The text a ``vph_*`` function writes into its buffer, sized to fit.
+    Its error (a -1) raises ValueError."""
+    fn = getattr(library(), name)
+    cap = 4096
+    while True:
+        buf = ctypes.create_string_buffer(cap)
+        n = fn(*args, buf, cap)
+        if n < 0:
+            raise ValueError(buf.value.decode(errors="replace"))
+        if n < cap:
+            return buf.raw[:n].decode(errors="replace")
+        cap = n + 1
+
+
+def _problems(text: str) -> list[tuple[str, str]]:
+    return [(code, sentence) for code, _, sentence in
+            (line.partition("\t") for line in text.splitlines())]
+
+
+def manifest_problems(manifest: bytes) -> list[str]:
+    """The rules an encoded ``PluginManifest`` breaks, as sentences."""
+    return [s for _, s in _problems(_answer("vph_manifest_problems", manifest, len(manifest)))]
+
+
+def package_problems(package: bytes, limits: bytes | None = None) -> list[tuple[str, str]]:
+    """Every rule a package breaks, as ``(error code, sentence)``: against an
+    encoded ``PluginLimits``, or only the ``invalid_package`` rules when
+    ``limits`` is None."""
+    return _problems(_answer("vph_package_problems", package, len(package), limits,
+                             len(limits or b"")))
+
+
+def package_verdict(package: bytes, limits: bytes) -> tuple[str, str] | None:
+    """What a device reporting ``limits`` answers at install: None when it
+    takes the package, else ``(error code, message)``."""
+    text = _answer("vph_package_verdict", package, len(package), limits, len(limits))
+    if not text:
+        return None
+    code, _, message = text.partition("\t")
+    return code, message
+
+
+def sound_name_problems(name: str) -> list[str]:
+    """The rule a sound's ``name`` breaks, as the sentence a device refuses
+    the package with; empty when it may name a sound."""
+    return [s for _, s in _problems(_answer("vph_sound_name_problems", name.encode()))]
+
+
+class Digest:
+    """A running ``DigestAlgorithm`` (plugin/abi.proto), computed by the
+    device's own implementation: ``update`` as hashlib's, ``digest`` its
+    big-endian value. Unknown algorithms raise ValueError."""
+
+    def __init__(self, algorithm: int) -> None:
+        self._lib = library()
+        self._d = self._lib.vph_digest_new(algorithm)
+        if not self._d:
+            raise ValueError(f"the host core computes no digest algorithm {algorithm}")
+        self._final = False
+
+    def update(self, data: bytes) -> None:
+        if self._final:
+            raise ValueError("update after digest()")
+        self._lib.vph_digest_update(self._d, data, len(data))
+
+    def digest(self) -> bytes:
+        self._final = True
+        n = self._lib.vph_digest_final(self._d, None, 0)
+        buf = ctypes.create_string_buffer(n)
+        self._lib.vph_digest_final(self._d, buf, n)
+        return buf.raw
+
+    def __del__(self) -> None:
+        if getattr(self, "_d", None):
+            self._lib.vph_digest_free(self._d)
+            self._d = None
+
+
+class ParsedProfile(NamedTuple):
+    name: str
+    description: str
+    limits: bytes  # an encoded PluginLimits
+    runtime: dict  # the host core's limits, by LIMIT_FIELDS name
+    instructions_per_ms: int
+
+
+def parse_profile(text: str) -> ParsedProfile:
+    """A limit profile's TOML, read by the reader the device runs."""
+    lib = library()
+    err = ctypes.create_string_buffer(1024)
+    h = lib.vph_profile_parse(text.encode(), err, len(err))
+    if not h:
+        raise ValueError(err.value.decode(errors="replace"))
+    try:
+        n = lib.vph_profile_limits(h, None, 0)
+        limits = ctypes.create_string_buffer(max(n, 1))
+        lib.vph_profile_limits(h, limits, len(limits))
+        runtime = _Limits()
+        lib.vph_profile_runtime(h, ctypes.byref(runtime))
+        return ParsedProfile(lib.vph_profile_name(h).decode(),
+                             lib.vph_profile_description(h).decode(), limits.raw[:n],
+                             {f: getattr(runtime, f) for f in LIMIT_FIELDS},
+                             lib.vph_profile_instructions_per_ms(h))
+    finally:
+        lib.vph_profile_free(h)
 
 
 class Backend(Protocol):

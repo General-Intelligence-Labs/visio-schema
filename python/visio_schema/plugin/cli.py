@@ -35,13 +35,7 @@ from visio_schema.plugin.build import (
 )
 from visio_schema.plugin.device import PluginClient, PluginCommandError, open_link
 from visio_schema.plugin.manifest import ManifestError, Project, load_project
-from visio_schema.plugin.package import (
-    limit_problems,
-    pack,
-    schema_problems,
-    sound_problems,
-    unpack,
-)
+from visio_schema.plugin.package import limit_problems, pack, package_problems, unpack
 from visio_schema.plugin.profiles import Profile, load_profiles
 from visio_schema.plugin.scenario import Result, ScenarioError, format_report, run_scenario
 from visio_schema.v1.control import plugin_pb2
@@ -198,11 +192,8 @@ def cmd_build(args: argparse.Namespace) -> int:
             sounds[name] = path.read_bytes()
         except OSError as e:
             problems.append(f"sound {name!r}: {e.strerror}: {path}")
-            continue
-        problems += sound_problems(name, sounds[name])
-    descriptors = custom_descriptors(project)
-    problems += schema_problems(manifest, descriptors)
-    package = pack(manifest, module, sounds, descriptors)
+    package = pack(manifest, module, sounds, custom_descriptors(project))
+    problems += package_problems(package)
     for profile in profiles:
         problems += [f"{profile.name}: {p}" for p in limit_problems(package, profile.limits)]
     if problems:
@@ -327,7 +318,8 @@ def _status(client: PluginClient, _args) -> int:
 
 def _install(client: PluginClient, args) -> int:
     data = Path(args.package).read_bytes()
-    problems = limit_problems(data, client.state().limits)
+    limits = client.state().limits.SerializeToString(deterministic=True)
+    problems = [s for _, s in hostlib.package_problems(data, limits)]
     if problems:
         raise _Fail("the device would refuse it:\n  " + "\n  ".join(problems))
 
