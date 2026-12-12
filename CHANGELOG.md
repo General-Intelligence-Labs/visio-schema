@@ -6,6 +6,9 @@ bump the MINOR version.
 
 ## Unreleased
 
+Add optional `SystemHealth.fan_rpm` telemetry. A present zero is a valid
+tachometer reading.
+
 ### Ingest API: optional upload reports
 
 Add `POST /v1/uploads/{upload_id}/report` to the Ingest API

@@ -176,4 +176,8 @@ message SystemHealth {
     THERMAL_RECORDING_GUARD_RECORDING_BLOCKED = 3;
   }
   optional ThermalRecordingGuard thermal_recording_guard = 13;
+
+  // Fan tachometer speed in revolutions per minute. Absent when unavailable;
+  // a present zero means the tachometer reported no rotation.
+  optional uint32 fan_rpm = 16;
 }
