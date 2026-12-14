@@ -29,6 +29,7 @@ __all__ = ["file_descriptor_set", "message_class"]
 # tests/test_imports.py both walk this tuple — a new payload type needs an
 # entry here and nothing else.
 _PAYLOAD_MODULES = (
+    "visio_schema.v1.corrupt_event_pb2",
     "visio_schema.v1.sensor.imu_raw_pb2",
     "visio_schema.v1.sensor.imu_quat_pb2",
     "visio_schema.v1.sensor.encoder_raw_pb2",

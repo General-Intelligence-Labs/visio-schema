@@ -156,6 +156,11 @@ def is_keyframe(fmt: str, access_unit: bytes) -> bool | None:
     syntax = _NAL_SYNTAX.get(codec)
     if syntax is None:
         return None
+    return _annexb_keyframe(syntax, access_unit) is True
+
+
+def _annexb_keyframe(syntax, access_unit: bytes) -> bool | None:
+    """Classify the first slice; None means there was no VCL in the prefix."""
     # Resolved once, not per NAL: this loop is the whole reason the path is cheap.
     shift, mask, vcl_lo, vcl_hi, key_lo, key_hi = syntax
     limit = min(len(access_unit), _MAX_PREFIX_BYTES)
@@ -165,7 +170,7 @@ def is_keyframe(fmt: str, access_unit: bytes) -> bool | None:
         if vcl_lo <= nal <= vcl_hi:  # the first slice classifies the picture
             return key_lo <= nal <= key_hi
         i = access_unit.find(_START_CODE, i + 3, limit)
-    return False
+    return None
 
 
 # The PyAV this decoder's output was MEASURED against. A different one decodes a
@@ -238,6 +243,14 @@ def _check_av_version(av) -> None:
         )
 
 
+class VideoCodecError(ValueError):
+    """The recording names a codec this backend cannot decode."""
+
+
+class VideoBitstreamError(ValueError):
+    """An explicitly identified invalid video access unit."""
+
+
 class HevcDecoder:
     """Decode one camera's AU stream to frames, 1-in-1-out."""
 
@@ -247,12 +260,14 @@ class HevcDecoder:
         _check_av_version(av)
         codec = _AV.get(fmt.lower())
         if codec is None:
-            raise ValueError(f"HevcDecoder: unsupported format {fmt!r}")
+            raise VideoCodecError(f"HevcDecoder: unsupported format {fmt!r}")
         self._av = av
         self._ctx = av.CodecContext.create(codec, "r")
         self._pixel_format = pixel_format
         self._synced = False
         self.hard_errors = 0
+        self.last_error: Exception | None = None
+        self._format = fmt
 
     def decode(self, access_unit: bytes) -> np.ndarray | None:
         """Decode one AU -> frame ndarray, or None (warm-up / corrupt AU).
@@ -261,11 +276,23 @@ class HevcDecoder:
         `RAW_LUMA16` gives ``(H, W)`` uint16 straight off plane 0, unconverted.
         """
         av = self._av
-        try:
-            frames = self._ctx.decode(av.Packet(access_unit))
-        except av.error.FFmpegError:  # partial/corrupt NAL — heals at next IDR
+        self.last_error = None
+        if not access_unit:
+            self.last_error = VideoBitstreamError("empty video access unit")
             if self._synced:
                 self.hard_errors += 1
+            return None
+        try:
+            frames = self._ctx.decode(av.Packet(access_unit))
+        except av.error.InvalidDataError as exc:  # partial/corrupt NAL — heals at next IDR
+            if self._synced:
+                self.hard_errors += 1
+            # Missing reference pictures before the first IDR are normal warm-up.
+            syntax = _NAL_SYNTAX.get(_AV[self._format.lower()])
+            warmup = (not self._synced and syntax is not None
+                      and _annexb_keyframe(syntax, access_unit) is False)
+            if not warmup:
+                self.last_error = exc
             return None
         if not frames:  # need-more-data: pre-keyframe warm-up (benign)
             return None

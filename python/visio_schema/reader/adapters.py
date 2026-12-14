@@ -30,9 +30,13 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 import numpy as np
+from google.protobuf.message import DecodeError
+
+if TYPE_CHECKING:
+    from .errors import ReadRecovery
 
 from .domain import (
     IMAGE_SCHEMA,
@@ -64,6 +68,7 @@ class AdapterContext:
 
     make_decoders: Callable | None
     message_class_for: Callable[[str], type]
+    recovery: ReadRecovery | None = None
 
 
 class ElementAdapter(Protocol):
@@ -143,9 +148,19 @@ class _DecodedAdapter:
             )
         self._proto = ctx.message_class_for(schema_name)()
         self._emit, self._flush = ctx.make_decoders(self._proto)
+        self._video = schema_name == VIDEO_SCHEMA
+        self._recovery = ctx.recovery
 
     def emit(self, data: bytes, topic: str, t_ns: Ns) -> Iterator[Triple]:
-        self._proto.ParseFromString(data)
+        try:
+            self._proto.ParseFromString(data)
+        except DecodeError as exc:
+            recovery = self._recovery
+            if not self._video or recovery is None or not recovery.best_effort:
+                raise
+            # The backend queues the drop alongside earlier in-flight AUs.
+            yield from self._emit.drop(topic, t_ns, exc)
+            return
         yield from self._emit(topic, t_ns)
 
     def flush(self) -> Iterator[Triple]:

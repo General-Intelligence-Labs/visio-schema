@@ -34,13 +34,21 @@ from typing import TYPE_CHECKING
 
 from visio_schema import message_class
 
-from ._decode import KEYFRAME_FORMATS, HevcDecoder, is_keyframe
+from ._decode import (
+    KEYFRAME_FORMATS,
+    HevcDecoder,
+    VideoCodecError,
+    decodable_formats,
+    is_keyframe,
+)
 from .adapters import AdapterContext, AdapterFactory, ElementAdapter, build_adapter
 from .domain import Element, Frame, FrameExposure, Ns
 
 if TYPE_CHECKING:  # import-only: keeps this module's runtime graph thin
     from visio_schema.routing import Channel
     from visio_schema.wire.message import Message
+
+    from .errors import ReadRecovery
 
 __all__ = ["cpu_video_decoders", "elements", "resolve_message_class"]
 
@@ -162,6 +170,27 @@ def _binder(gray: bool, pool: DecodePool | None = None) -> Callable:
     return lambda proto: cpu_video_decoders(proto, pixel_format, pool=pool)
 
 
+@dataclass(frozen=True)
+class _DecodeNotice:
+    code: int
+    exc: Exception | None = None
+    last_good_ns: Ns | None = None
+    sequence: int | None = None
+
+
+@dataclass(frozen=True, eq=False)
+class _DecodeResult:
+    image: object = None
+    events: tuple[_DecodeNotice, ...] = ()
+    error: Exception | None = None
+
+    def notify(self, recovery: ReadRecovery | None, topic: str, t_ns: Ns) -> None:
+        for event in self.events:
+            recovery.event(event.code, topic=topic, timestamp_ns=t_ns,
+                           last_good_ns=event.last_good_ns, exc=event.exc,
+                           sequence=event.sequence)
+
+
 @dataclass(frozen=True, eq=False)
 class PendingFrame:
     """A camera frame whose decode is running on a `DecodePool` worker.
@@ -173,9 +202,23 @@ class PendingFrame:
 
     topic: str
     t_ns: Ns
-    future: Future
+    future: Future | _DecodeResult
     frame_id: str
     exposure: FrameExposure | None
+    recovery: ReadRecovery | None = None
+
+    def resolve(self) -> Frame | None:
+        result = self.future if isinstance(self.future, _DecodeResult) else self.future.result()
+        if isinstance(result, _DecodeResult):
+            result.notify(self.recovery, self.topic, self.t_ns)
+            if result.error is not None:
+                raise result.error
+            img = result.image
+        else:
+            img = result
+        if img is None:
+            return None
+        return Frame(self.topic, self.t_ns, img, self.frame_id, exposure=self.exposure)
 
 
 class DecodePool:
@@ -225,10 +268,9 @@ class DecodePool:
             el = buf.popleft()
             if isinstance(el, PendingFrame):
                 pending -= 1
-                img = el.future.result()
-                if img is None:
+                el = el.resolve()
+                if el is None:
                     continue
-                el = Frame(el.topic, el.t_ns, img, el.frame_id, exposure=el.exposure)
             yield el
 
     def close(self) -> None:
@@ -242,6 +284,7 @@ def cpu_video_decoders(
     pixel_format: str = "rgb24",
     exposure_at: Callable[[str, Ns], FrameExposure | None] | None = None,
     *, state: dict | None = None, pool: DecodePool | None = None,
+    recovery: ReadRecovery | None = None,
 ) -> tuple[Callable, Callable]:
     """Per-camera PyAV decoders: 1-in-1-out, stamped with the current AU's ``t``.
 
@@ -257,7 +300,8 @@ def cpu_video_decoders(
     element becomes a `PendingFrame` holding the future, and `DecodePool.resolve`
     turns it back into the identical `Frame` (or drops it, exactly where the
     synchronous path would have returned nothing) after the reorder heap. Decoder
-    construction, the keyframe gate and the timestamp stay here, in stream order.
+    construction and recovery state run on that same per-topic FIFO; event
+    callbacks stay on the coordinating thread in `DecodePool.resolve`.
     """
     continuation = state is not None
     state = {} if state is None else state
@@ -266,29 +310,116 @@ def cpu_video_decoders(
     # Resolved once, not per frame: it is fixed when the binder is built.
     at = exposure_at or (lambda _topic, _t: None)
 
-    def emit(topic: str, t: Ns) -> Iterator[tuple[Ns, Ns, Element]]:
+    waiting = state.setdefault("waiting", set())
+    need_idr = state.setdefault("need_idr", set())
+    last_good = state.setdefault("last_good", {})
+    best_effort = recovery is not None and recovery.best_effort
+    supported_formats = decodable_formats()
+
+    def reset(topic: str) -> None:
+        decoders.pop(topic, None)
+        formats.pop(topic, None)
+        waiting.add(topic)
+
+    def compute(topic: str, t: Ns, fmt: str, frame_id: str, data: bytes,
+                proto_error: Exception | None = None,
+                sequence: int | None = None) -> _DecodeResult:
+        events = []
+        if best_effort:
+            from visio_schema.v1.corrupt_event_pb2 import CorruptEvent as E
+
+        def dropped(code: int, exc: Exception) -> _DecodeResult:
+            reset(topic)
+            return _DecodeResult(events=(
+                _DecodeNotice(code, exc, last_good.get(topic), sequence),
+                _DecodeNotice(E.VIDEO_AU_DECODE_RESET, exc, last_good.get(topic), sequence),
+            ))
+
+        if proto_error is not None:
+            return dropped(E.VIDEO_AU_PROTOBUF_DROPPED, proto_error)
+        # A changed/unknown codec must still be diagnosed, not silently gated.
+        if best_effort and fmt.lower() not in supported_formats:
+            return dropped(E.VIDEO_AU_CODEC_DROPPED,
+                           VideoCodecError(f"unsupported format {fmt!r}"))
+        if (topic in waiting or (topic in need_idr
+                                 and (best_effort or fmt.lower() in KEYFRAME_FORMATS))):
+            keyframe = is_keyframe(fmt, data)
+            if best_effort and keyframe is None:
+                # Resolve refusals in AU order, just like recovery notices.
+                return _DecodeResult(error=VideoCodecError(
+                    f"cannot recover format {fmt!r} on {topic!r}: "
+                    "keyframe classification is unavailable"))
+            if keyframe is not True:
+                return _DecodeResult()
         dec = decoders.get(topic)
-        if formats.get(topic) != (video.format, video.frame_id):
+        if formats.get(topic) != (fmt, frame_id):
             dec = None
         if dec is None:
             decoders.pop(topic, None)
             formats.pop(topic, None)
-            if (continuation and video.format.lower() in KEYFRAME_FORMATS and
-                    not is_keyframe(video.format, video.data)):
-                return
-            formats[topic] = (video.format, video.frame_id)
-            dec = decoders[topic] = HevcDecoder(video.format, pixel_format)
-        if pool is not None:
-            # Copy the AU now: the adapter reuses its parsed proto for the next
-            # message, long before the worker gets to this one.
-            future = pool.submit(topic, dec.decode, bytes(video.data))
-            yield t, t, PendingFrame(topic, t, future, video.frame_id, at(topic, t))
-            return
-        img = dec.decode(video.data)
+            # Unknown codecs are data errors; installed-decoder failures are not.
+            if (continuation and fmt.lower() in KEYFRAME_FORMATS
+                    and not is_keyframe(fmt, data)):
+                return _DecodeResult()
+            dec = decoders[topic] = HevcDecoder(fmt, pixel_format)
+            formats[topic] = (fmt, frame_id)
+        img = dec.decode(data)
+        if img is None and (topic in waiting or topic in need_idr):
+            decoders.pop(topic, None)
+            formats.pop(topic, None)
+        error = getattr(dec, "last_error", None)
+        if best_effort and error is not None:
+            reset(topic)
+            return _DecodeResult(events=(
+                _DecodeNotice(E.VIDEO_AU_DECODE_RESET, error, last_good.get(topic), sequence),
+            ))
         if img is not None:
-            yield t, t, Frame(
-                topic, t, img, video.frame_id, exposure=at(topic, t)
-            )
+            need_idr.discard(topic)
+            if topic in waiting:
+                waiting.remove(topic)
+                events.append(_DecodeNotice(E.VIDEO_AU_DECODE_RECOVERED,
+                                            last_good_ns=last_good.get(topic),
+                                            sequence=sequence))
+            last_good[topic] = t
+        return _DecodeResult(img, tuple(events))
+
+    def dispatch(topic: str, t: Ns, fmt: str, frame_id: str, data: bytes,
+                 proto_error: Exception | None = None) -> Iterator[tuple[Ns, Ns, Element]]:
+        sequence = recovery.message_sequence if recovery is not None else None
+        if pool is not None:
+            future = pool.submit(topic, compute, topic, t, fmt, frame_id, data,
+                                 proto_error, sequence)
+            yield t, t, PendingFrame(topic, t, future, frame_id, at(topic, t), recovery)
+            return
+        result = compute(topic, t, fmt, frame_id, data, proto_error, sequence)
+        if best_effort:
+            # Include dropped AUs so both paths advance the same reorder watermark.
+            yield t, t, PendingFrame(topic, t, result, frame_id, at(topic, t), recovery)
+        elif result.image is not None:
+            yield t, t, Frame(topic, t, result.image, frame_id, exposure=at(topic, t))
+
+    def emit(topic: str, t: Ns) -> Iterator[tuple[Ns, Ns, Element]]:
+        # Copy the AU now: the adapter reuses its parsed proto for the next
+        # message, long before the worker gets to this one.
+        yield from dispatch(topic, t, video.format, video.frame_id, bytes(video.data))
+
+    def drop(topic: str, t: Ns, exc: Exception) -> Iterator[tuple[Ns, Ns, Element]]:
+        yield from dispatch(topic, t, "", "", b"", exc)
+
+    emit.drop = drop
+
+    def clear_topic(topic: str) -> None:
+        decoders.pop(topic, None)
+        formats.pop(topic, None)
+        need_idr.add(topic)
+
+    def reset_topic(topic: str) -> None:
+        if pool is None:
+            clear_topic(topic)
+        else:
+            pool.submit(topic, clear_topic, topic)
+
+    state["reset_topic"] = reset_topic
 
     def flush() -> Iterator[tuple[Ns, Ns, Element]]:
         return
@@ -315,6 +446,13 @@ def _reorder(
     lateness budget for cross-topic delivery jitter. An element later than the budget
     is still yielded — out of order — rather than dropped.
     """
+    def release(el):
+        if isinstance(el, PendingFrame) and isinstance(el.future, _DecodeResult):
+            el = el.resolve()
+            if el is None:
+                return
+        yield el
+
     heap: list[tuple[Ns, int, Element]] = []
     seq = 0
     watermark: Ns = 0
@@ -324,6 +462,6 @@ def _reorder(
         seq += 1
         cutoff = watermark - reorder_ns
         while heap and heap[0][0] <= cutoff:
-            yield heapq.heappop(heap)[2]
+            yield from release(heapq.heappop(heap)[2])
     while heap:  # drain the tail in order
-        yield heapq.heappop(heap)[2]
+        yield from release(heapq.heappop(heap)[2])
