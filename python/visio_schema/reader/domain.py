@@ -29,9 +29,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from .sharding import IndexSource
 
 Ns = int  # nanoseconds on the heartbeat-synchronized clock (int64)
 
@@ -417,17 +420,22 @@ class FileSummary:
     or a producer's own record) without interpreting any of them, so a consumer
     decides for itself which it cares about. ``status`` is ``ok`` for a file with
     an intact summary and ``truncated`` for one indexed by the tolerant linear
-    scan (a tail-truncated recording); a file with no readable magic never
-    reaches here — the reader refuses it outright.
+    scan (a tail-truncated recording). ``corrupt`` preserves an input quarantined
+    by best-effort reading; its bounds are trustworthy only when ``index_source``
+    is ``MCAP_SUMMARY``.
     """
 
     path: str  # the file's path, as the reader opened it
     size: int  # bytes on disk
-    status: Literal["ok", "truncated"]
+    status: Literal["ok", "truncated", "corrupt"]
     messages: int  # total across channels
     start_ns: Ns | None
     end_ns: Ns | None
     metadata_names: tuple[str, ...] | None  # None when scanned (truncated)
+    index_source: IndexSource | None = None
+    recording_id: str | None = None
+    part_index: int | None = None
+    key: str | None = None
 
 
 @dataclass(frozen=True)

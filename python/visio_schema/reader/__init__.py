@@ -107,6 +107,7 @@ from .domain import (
     TopicInfo,
     make_T,
 )
+from .errors import RecordingReadError, ShardBoundary
 from .interp import blend, interpolator, slerp_xyzw
 from .ops import ResampleMode, prefetch, sync
 from .rows import cpu_video_decoders, elements, resolve_message_class
@@ -165,11 +166,13 @@ __all__ = [
     "Pose",
     "ReadoutDirection",
     "Record",
+    "RecordingReadError",
     "ResampleMode",
     "SampleMethod",
     "Sampled",
     "Session",
     "SessionMeta",
+    "ShardBoundary",
     "ShardCatalog",
     "ShardCatalogBuilder",
     "ShardEntry",

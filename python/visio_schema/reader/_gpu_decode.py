@@ -37,6 +37,8 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from ._decode import VideoBitstreamError, VideoCodecError
+
 if TYPE_CHECKING:  # device array; only a type hint, no import at module load
     import cupy
 
@@ -63,21 +65,18 @@ class NvDecoder:
 
         name = _CODEC.get(fmt.lower())
         if name is None:
-            raise ValueError(f"NvDecoder: unsupported format {fmt!r}")
+            raise VideoCodecError(f"NvDecoder: unsupported format {fmt!r}")
         self._nvc = nvc
         self._cupy = cupy
         self._memcpy = cupy.cuda.runtime.memcpy
         self._d2d = cupy.cuda.runtime.memcpyDeviceToDevice
         self._dec = nvc.CreateDecoder(
-            gpuid=gpuid,
-            codec=getattr(nvc.cudaVideoCodec, name),
-            usedevicememory=True,
+            gpuid=gpuid, codec=getattr(nvc.cudaVideoCodec, name), usedevicememory=True,
             outputColorType=nvc.OutputColorType.RGB,
         )
         # PacketData.bsl_data is a raw host pointer into this buffer; NVDEC reads
         # it during Decode, so it must outlive the call — hold the last one.
         self._au_buf: np.ndarray | None = None
-        self.hard_errors = 0
 
     def decode(self, access_unit: bytes, t_ns: int) -> list[DecodedFrame]:
         """Feed one AU (tagged with ``t_ns``); return the frames it flushed out.
@@ -85,6 +84,8 @@ class NvDecoder:
         Usually 0 (pipeline priming) or 1, occasionally more. Each carries the
         exact ``t_ns`` of the AU it decodes from, recovered from the frame PTS.
         """
+        if not access_unit:
+            raise VideoBitstreamError("empty video access unit")
         nvc = self._nvc
         self._au_buf = np.frombuffer(access_unit, np.uint8)
         pkt = nvc.PacketData()

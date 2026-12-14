@@ -6,6 +6,20 @@ bump the MINOR version.
 
 ## Unreleased
 
+### Recording corruption observations
+
+Add reader-produced `visio_schema.v1.CorruptEvent` observations. The internal
+`reader` API gains opt-in best-effort shard isolation, synchronous sparse shard
+boundaries, message-level video recovery and exposure opt-out. Strict reading
+remains the default; transport, environment and allocation errors are not
+recording damage. Inventory retains corrupt parts, their logical keys and known
+rotation identity, and distinguishes original Summary bounds from scan-prefix
+observations. Optional source sequence and physical record/chunk location fields
+preserve known provenance without inventing unavailable offsets. Consumers own
+derived metadata, report contracts, persistence and interval derivation; these are
+not schema APIs. The package-root facade is unchanged. See
+[best-effort recording reads](docs/reader-recovery.md).
+
 ### Plugins (ABI 0, preview)
 
 A device can run one user-installed WebAssembly plugin, with the phone app's

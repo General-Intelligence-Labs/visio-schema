@@ -37,10 +37,13 @@ format, not correcting it, so that stays.
 from __future__ import annotations
 
 import bisect
+import errno
 import heapq
 import logging
+import os
 import struct
-from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from collections import Counter, deque
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from functools import cache
@@ -49,22 +52,24 @@ from typing import BinaryIO
 
 import numpy as np
 from google.protobuf.descriptor_pb2 import FileDescriptorSet
+from google.protobuf.message import DecodeError
 from mcap.exceptions import (
     DecoderNotFoundError,
     McapError,
     UnsupportedCompressionError,
 )
-from mcap.reader import NonSeekingReader, make_reader
+from mcap.reader import FOOTER_SIZE, NonSeekingReader, make_reader
 from mcap.records import Metadata
-from mcap.stream_reader import StreamReader
+from mcap.stream_reader import MAGIC_SIZE, StreamReader
 
 from visio_schema import message_class
 from visio_schema.mcap.reader import (
     _rotation_from_metadata,
     _RotationIdentity,
 )
+from visio_schema.v1.corrupt_event_pb2 import CorruptEvent
 
-from ._decode import KEYFRAME_FORMATS, is_keyframe
+from ._decode import KEYFRAME_FORMATS, decodable_formats, is_keyframe
 from .adapters import AdapterContext, AdapterFactory, build_adapter
 from .domain import (
     CAM_CALIB_SCHEMA,
@@ -92,7 +97,14 @@ from .domain import (
     TopicInfo,
     make_T,
 )
-from .rows import DecodePool, _reorder, cpu_video_decoders, resolve_message_class
+from .errors import (
+    DATA_ERRORS,
+    ReadRecovery,
+    RecordingCorruption,
+    RecordingReadError,
+    ShardBoundary,
+)
+from .rows import DecodePool, PendingFrame, _reorder, cpu_video_decoders, resolve_message_class
 
 FRAME_INFO_SUFFIX = "/frame_info"
 CAPTURE_METADATA = "visio.capture"
@@ -211,6 +223,7 @@ def _linear_messages(
     topics: Sequence[str] | None = None,
     start_ns: Ns | None = None,
     end_ns: Ns | None = None,
+    *, validate_crcs: bool = False,
 ):
     """Forward-only read of ONE file, consulting no summary. Errors propagate.
 
@@ -227,10 +240,43 @@ def _linear_messages(
     reorder buffer and the keyframe path already tolerate (see `keyframe_stream`).
     """
     with open(path, "rb") as f:
-        yield from NonSeekingReader(f).iter_messages(
+        reader = NonSeekingReader(f, validate_crcs=True) if validate_crcs else NonSeekingReader(f)
+        yield from _checked_mcap_messages(reader.iter_messages(
             topics=topics, start_time=start_ns, end_time=end_ns,
             log_time_order=False,
-        )
+        ), path)
+
+
+def _checked_mcap_messages(rows, path):
+    """Translate parser failures at the library iterator boundary, not user code."""
+    iterator = iter(rows)
+    while True:
+        try:
+            item = next(iterator)
+        except StopIteration:
+            return
+        except KeyError as exc:
+            raise RecordingCorruption(
+                f"{path}: MCAP message references an undefined channel or schema {exc}"
+            ) from exc
+        except OverflowError as exc:
+            raise RecordingCorruption(f"{path}: MCAP record length overflows the reader") from exc
+        except RuntimeError as exc:
+            # python-lz4 exposes no data-error subclass. Require its exact error
+            # prefix and the MCAP decompression call site, never a generic runtime error.
+            from mcap import stream_reader
+
+            decompressor = getattr(
+                stream_reader, "_get_chunk_data", stream_reader.get_chunk_data_stream)
+            tb = exc.__traceback__
+            while tb is not None:
+                if (tb.tb_frame.f_code is decompressor.__code__
+                        and getattr(tb.tb_frame.f_locals.get("chunk"), "compression", None) == "lz4"
+                        and str(exc).startswith("LZ4F_")):
+                    raise RecordingCorruption(f"{path}: corrupt LZ4 chunk: {exc}") from exc
+                tb = tb.tb_next
+            raise
+        yield item
 
 
 def _iter_messages_truncated(
@@ -238,6 +284,9 @@ def _iter_messages_truncated(
     topics: Sequence[str] | None = None,
     start_ns: Ns | None = None,
     end_ns: Ns | None = None,
+    *,
+    recovery: ReadRecovery | None = None,
+    last_good_ns: Ns | None = None,
 ):
     """`_linear_messages`, treating a truncation error as end-of-file.
 
@@ -247,13 +296,22 @@ def _iter_messages_truncated(
     """
     got = 0
     try:
-        for item in _linear_messages(path, topics, start_ns, end_ns):
+        rows = _linear_messages(path, topics, start_ns, end_ns,
+                                validate_crcs=bool(recovery and recovery.best_effort))
+        for item in rows:
+            last_good_ns = (item[2].log_time if last_good_ns is None
+                            else max(last_good_ns, item[2].log_time))
             yield item
             got += 1
     except _ENVIRONMENT_ERRORS:
         raise
     except _TRUNCATION_ERRORS as e:
+        if recovery is not None and not recovery.is_data_error(e):
+            raise
         _log_recovery(path, got, e, "message")
+        if recovery is not None:
+            recovery.event(CorruptEvent.MCAP_TAIL_TRUNCATED,
+                           last_good_ns=last_good_ns, exc=e)
 
 
 def _linear_metadata(path: Path):
@@ -357,8 +415,12 @@ class _BorrowedFile:
         return getattr(self.file, name)
 
 
-class SummaryUnavailableError(ValueError):
+class SummaryUnavailableError(RecordingReadError):
     """The MCAP summary is absent or unreadable; a local scan may recover it."""
+
+    def __init__(self, detail: str):
+        self.shard = ""
+        ValueError.__init__(self, detail)
 
 
 @dataclass
@@ -403,6 +465,21 @@ def _rotation_order(
     return sorted(range(len(starts)), key=file_order)
 
 
+def _inventory_order(
+    starts: Sequence[Ns | None], ends: Sequence[Ns | None],
+    rotations: Sequence[_RotationIdentity | None], owners: Sequence[int],
+) -> list[int]:
+    """Sort known inventory while retaining fully unknown input slots."""
+    unknown = {i for i, (start, end, rotation) in enumerate(
+        zip(starts, ends, rotations, strict=True))
+        if start is None and end is None and rotation is None}
+    known = [i for i in range(len(starts)) if i not in unknown]
+    order = _rotation_order([starts[i] for i in known], [rotations[i] for i in known],
+                            [owners[i] for i in known])
+    ordered = iter(known[i] for i in order)
+    return [i if i in unknown else next(ordered) for i in range(len(starts))]
+
+
 class _FileIndex:
     """Shared summary parsing for local paths and borrowed seekable streams.
 
@@ -413,10 +490,16 @@ class _FileIndex:
     def __init__(
         self, path: Path | BinaryIO, *, require_index: bool = False,
         label: str | None = None,
+        recovery: ReadRecovery | None = None,
     ) -> None:
+        from .sharding import IndexSource
+
         local = isinstance(path, Path)
+        self._recovery = recovery
+        self.index_source = IndexSource.MCAP_SUMMARY
         self.path = path if local else (label or "<MCAP stream>")
         self.chan: dict[int, tuple[str, str]] = {}  # id -> (topic, schema_name)
+        self.missing_schema = False
         self.counts: dict[int, int] = {}
         self.start_ns: Ns | None = None
         self.end_ns: Ns | None = None
@@ -442,20 +525,32 @@ class _FileIndex:
             except _ENVIRONMENT_ERRORS:
                 raise
             except (*_TRUNCATION_ERRORS, OSError) as e:
-                if isinstance(e, OSError) and not local:
-                    raise  # Remote I/O failures are not damaged MCAP summaries.
+                if isinstance(e, OSError) and not (
+                    local and e.errno == errno.EINVAL
+                    and path.stat().st_size < FOOTER_SIZE + MAGIC_SIZE
+                ):
+                    raise  # Only a short local file can seek before its footer.
                 # The footer lives at the END of the file, so a recording cut off
                 # mid-write (device died / upload aborted) fails exactly here —
                 # while everything before the cut is still readable. A summary-less
                 # file returns None instead; both land in the scan below, but only
                 # this one is a partial recording the caller should be told about.
                 #
-                # OSError joins the tuple for the most truncated file there is: the
+                # EINVAL joins the tuple for the most truncated file there is: the
                 # footer seek is relative to the END, so a file shorter than a
                 # footer seeks before byte 0 and raises EINVAL rather than anything
                 # MCAP-shaped. Without it, one 12-byte tail chunk kills the whole
                 # Session — `_FileIndex`es are built eagerly, so no per-file
                 # quarantine catches it.
+                if local and recovery is not None and recovery.best_effort:
+                    # A still-present closing magic rules out a missing tail:
+                    # a damaged Summary is not permission to relabel it as a prefix.
+                    if path.stat().st_size >= FOOTER_SIZE + MAGIC_SIZE:
+                        f.seek(-MAGIC_SIZE, os.SEEK_END)
+                        if f.read(MAGIC_SIZE) == b"\x89MCAP0\r\n":
+                            raise RecordingCorruption(
+                                f"{self.path}: damaged MCAP summary with an intact tail"
+                            ) from e
                 if not require_index and local:
                     _log.warning(
                         "%s: unreadable MCAP summary (%s: %s) — treating as "
@@ -480,6 +575,7 @@ class _FileIndex:
                 why = ("the file is truncated" if self.truncated
                        else "the file was written without an index")
                 raise SummaryUnavailableError(f"{self.path}: no MCAP summary — {why}")
+            self.index_source = IndexSource.LINEAR_SCAN
             self._scan()
             return
         self.metadata_names = tuple(mi.name for mi in summary.metadata_indexes)
@@ -492,6 +588,7 @@ class _FileIndex:
             # produces one — so a caller can report the broken reference rather
             # than a schema mismatch against "".
             self.chan[cid] = (c.topic, schemas.get(c.schema_id, ""))
+            self.missing_schema |= c.schema_id != 0 and c.schema_id not in schemas
         if summary.statistics is not None:
             stats = summary.statistics
             self.counts = dict(stats.channel_message_counts)
@@ -520,8 +617,8 @@ class _FileIndex:
         Bounds are min/max rather than first/last because the scan runs in FILE
         order, which is only near log-time order.
         """
-        rows = (_iter_messages_truncated(self.path) if self.truncated
-                else _linear_messages(self.path))
+        rows = (_iter_messages_truncated(self.path, recovery=self._recovery)
+                if self.truncated else _linear_messages(self.path))
         for schema, channel, msg in rows:
             if schema is not None:
                 self.schema_rec.setdefault(schema.name, schema)
@@ -547,6 +644,8 @@ class Session:
         adapters: Mapping[str, AdapterFactory] | None = None,
         require_index: bool = False,
         topic_mode: str = "auto",
+        best_effort: bool = False,
+        on_event: Callable[[ShardBoundary | CorruptEvent], None] | None = None,
     ) -> None:
         """Each positional argument is one **stream**; they share a timeline.
 
@@ -581,10 +680,17 @@ class Session:
         `topics()` mean exactly one thing: a channel referencing a schema the
         summary does not define.
         """
+        self._best_effort = best_effort
+        self._recovery = ReadRecovery(best_effort=best_effort, on_event=on_event)
+        self._corrupt: set[Path] = set()
+        self._all_index: dict[Path, _FileIndex] = {}
+        self._inventory: list[list[FileSummary]] = []
+        self._source_origin: dict[Path, int] = {}
         groups_raw = [
             _expand_sources([s] if isinstance(s, str | Path) else s)
             for s in streams
         ]
+        self._source_keys = _logical_shard_keys(groups_raw)
         # Which original positional each surviving stream came from — the
         # empty-stream filter below compacts indices, so `stream_summaries` (and
         # any caller that labels streams by position) cannot otherwise recover
@@ -593,19 +699,56 @@ class Session:
         groups = [g for g in groups_raw if g]
         if not groups:
             raise ValueError("Session: no .mcap files found in sources")
-        flat: list[Path] = []
-        owner: list[int] = []
-        for sid, g in enumerate(groups):
-            flat.extend(g)
-            owner.extend([sid] * len(g))
-        index = [_FileIndex(p, require_index=require_index) for p in flat]
-        self._truncated = frozenset(p for p, ix in zip(flat, index, strict=True) if ix.truncated)
-        self._rotation_ids = {ix.path: self._rotation_identity(ix) for ix in index}
+        self._rotation_ids: dict[Path, _RotationIdentity | None] = {}
+        self._truncated = frozenset()
+        for sid, group in enumerate(groups):
+            inventory = []
+            self._inventory.append(inventory)
+            for path in group:
+                self._source_origin[path] = stream_origin[sid]
+                size = path.stat().st_size
+                inventory.append(FileSummary(
+                    path=str(path), size=size, status="ok", messages=0,
+                    start_ns=None, end_ns=None, metadata_names=None,
+                    key=self._source_keys[path],
+                ))
+                try:
+                    if size == 0:
+                        raise RecordingReadError(str(path), "empty MCAP shard")
+                    idx = _FileIndex(path, require_index=require_index,
+                                     recovery=self._shard_recovery(path))
+                    self._all_index[path] = idx
+                    inventory[-1] = self._file_summary(path, idx, size)
+                    if idx.truncated:
+                        self._truncated = self._truncated | {path}
+                    if best_effort and idx.missing_schema:
+                        raise RecordingCorruption(f"{path}: channel references an undefined schema")
+                    if best_effort and idx.truncated and not idx.counts:
+                        raise RecordingReadError(str(path), "no recoverable messages")
+                    rotation = self._rotation_identity(idx)
+                    self._rotation_ids[path] = rotation
+                    if rotation is not None:
+                        inventory[-1] = replace(inventory[-1], recording_id=rotation[0],
+                                                part_index=rotation[1])
+                except DATA_ERRORS as exc:
+                    if not best_effort or not self._recovery.is_data_error(exc):
+                        raise
+                    if stream_origin[sid] != 0:
+                        raise
+                    self._skip_shard(path, exc)
+        healthy = [(path, self._all_index[path], sid)
+                   for sid, group in enumerate(groups) for path in group
+                   if path not in self._corrupt]
+        if (best_effort and groups_raw[0]
+                and not any(self._source_origin[p] == 0 for p, _, _ in healthy)):
+            raise RecordingReadError(str(streams[0]), "all recording shards are unavailable")
+        index = [idx for _, idx, _ in healthy]
+        owner = [sid for _, _, sid in healthy]
         order = _rotation_order(
             [ix.start_ns for ix in index],
             [self._rotation_ids[ix.path] for ix in index], owner,
         )
-        self._files = [flat[i] for i in order]
+        self._files = [healthy[i][0] for i in order]
         self._index = [index[i] for i in order]
         owner = [owner[i] for i in order]
         # Which files belong to which stream, in the sorted order — the read path
@@ -651,6 +794,63 @@ class Session:
                     f"(present: {sorted(present)}). Check the spelling — an "
                     f"override for an absent schema does nothing, silently."
                 )
+
+    def _shard_recovery(self, path: Path) -> ReadRecovery:
+        return self._recovery.for_shard(self._source_keys[path])
+
+    def _file_summary(self, path: Path, idx: _FileIndex, size: int) -> FileSummary:
+        return FileSummary(
+            path=str(path), size=size,
+            status="truncated" if idx.truncated else "ok",
+            messages=sum(idx.counts.values()), start_ns=idx.start_ns,
+            end_ns=idx.end_ns, metadata_names=idx.metadata_names,
+            index_source=idx.index_source, key=self._source_keys[path],
+        )
+
+    def _skip_shard(self, path: Path, exc: Exception,
+                    last_good_ns: Ns | None = None) -> None:
+        """Quarantine once; retain trusted inventory even after a body failure."""
+        if path in self._corrupt:
+            return
+        if self._source_origin.get(path, 0) != 0:
+            raise exc
+        self._corrupt.add(path)
+        for inventory in self._inventory:
+            for i, summary in enumerate(inventory):
+                if summary.path == str(path):
+                    inventory[i] = replace(summary, status="corrupt")
+        self._shard_recovery(path).event(
+            CorruptEvent.MCAP_SHARD_SKIPPED, exc=exc, last_good_ns=last_good_ns,
+            detail=str(exc).replace(str(path), self._source_keys[path]),
+        )
+
+    def _metadata_candidates(self):
+        """Prefer intact siblings without crossing known recording identities."""
+        pairs = [(p, idx) for p, idx in zip(self._files, self._index, strict=True)
+                 if p not in self._corrupt]
+        if self._best_effort:
+            identities: dict[int, tuple[set[str], set[str]]] = {}
+            for path, idx in self._all_index.items():
+                devices, recordings = identities.setdefault(
+                    self._source_origin[path], (set(), set()))
+                device = _detect_device(t for t, _, _ in idx.topics())
+                if device is not None:
+                    devices.add(device)
+                rotation = self._rotation_ids.get(path)
+                if rotation is not None:
+                    recordings.add(rotation[0])
+                if len(devices) > 1 or len(recordings) > 1:
+                    raise RecordingReadError(
+                        str(path), "cannot mix metadata from different devices or recordings")
+        return sorted(pairs, key=lambda pair: pair[1].truncated)
+
+    def _metadata_fallback(self, path: Path, detail: str) -> None:
+        if self._best_effort:
+            primary = next((p for p in self._source_origin
+                            if self._source_origin[p] == self._source_origin[path]), None)
+            if path != primary:
+                self._shard_recovery(path).event(
+                    CorruptEvent.METADATA_FALLBACK, detail=detail)
 
     def _seam_slack(self) -> Ns:
         """How far a chunk boundary hands time BACK, worst case, across streams.
@@ -745,6 +945,8 @@ class Session:
         adapters: Mapping[str, AdapterFactory] | None = None,
         topic_mode: str = "auto",
         require_index: bool = False,
+        best_effort: bool = False,
+        on_event: Callable[[ShardBoundary | CorruptEvent], None] | None = None,
     ) -> Session:
         """A read-only recording plus sidecars from any (writable) root.
 
@@ -755,7 +957,8 @@ class Session:
         # following it, so it must merge against the chunks, not append to them.
         return cls(recording, *sidecars, device=device, reorder_ns=reorder_ns,
                    adapters=adapters, topic_mode=topic_mode,
-                   require_index=require_index)
+                   require_index=require_index, best_effort=best_effort,
+                   on_event=on_event)
 
     @contextmanager
     def part_session(self, part: FileSummary, *, require_index: bool = True):
@@ -764,6 +967,8 @@ class Session:
         `require_index=False` allows a linear scan of a truncated part (no
         chunk index); the default stays fail-closed on index-less parts.
         """
+        if Path(part.path) in self._corrupt:
+            raise RecordingReadError(part.path, "cannot open a quarantined shard")
         yield Session(part.path, device=self.device, require_index=require_index,
                       topic_mode="preserve" if self.device is None else "auto")
 
@@ -809,6 +1014,7 @@ class Session:
         topics: Sequence[str] | None = None,
         start_ns: Ns | None = None,
         end_ns: Ns | None = None,
+        validate_crcs: bool | None = None,
     ):
         """One file's ``(schema, channel, message)`` triples, truncation-aware.
 
@@ -819,21 +1025,38 @@ class Session:
         opening a truncated file with `make_reader` — whose every entry point
         re-reads the absent footer.
         """
+        if path in self._corrupt:
+            raise RecordingReadError(str(path), "cannot read a quarantined shard")
         if path in self._truncated:
+            context = self._shard_recovery(path)
+            if validate_crcs is not None:
+                context.best_effort = validate_crcs
             yield from _iter_messages_truncated(
-                path, topics=topics, start_ns=start_ns, end_ns=end_ns)
+                path, topics=topics, start_ns=start_ns, end_ns=end_ns,
+                recovery=context, last_good_ns=self._all_index[path].end_ns)
             return
         with open(path, "rb") as f:
-            yield from make_reader(f).iter_messages(
-                topics=topics, start_time=start_ns, end_time=end_ns)
+            yield from _checked_mcap_messages(
+                make_reader(f, validate_crcs=(self._best_effort if validate_crcs is None
+                                              else validate_crcs)).iter_messages(
+                    topics=topics, start_time=start_ns, end_time=end_ns), path)
 
     def _iter_file_metadata(self, path: Path):
         """One file's MCAP metadata records, truncation-aware (as `_read_messages`)."""
-        if path in self._truncated:
-            yield from _linear_metadata(path)
+        if path in self._corrupt:
             return
-        with open(path, "rb") as f:
-            yield from make_reader(f).iter_metadata()
+        try:
+            if path in self._truncated:
+                pending = list(_linear_metadata(path))
+            else:
+                with open(path, "rb") as f:
+                    pending = list(make_reader(f).iter_metadata())
+        except DATA_ERRORS as exc:
+            if not self._best_effort or not self._recovery.is_data_error(exc):
+                raise
+            self._skip_shard(path, exc)
+            return
+        yield from pending
 
     # --- cheap indexed metadata (summary read; NO decode pass) ----------- #
     # "Cheap" is the INTACT file's guarantee, and it comes from the summary. A
@@ -887,7 +1110,7 @@ class Session:
 
         if self._calibrations is None:
             topics = self._calib_topics()
-            topics.extend(t for idx in self._index for t, schema, _n in idx.topics()
+            topics.extend(t for idx in self._all_index.values() for t, schema, _n in idx.topics()
                           if schema == "visio_schema.v1.calibration.FiducialCalibration"
                           and t.endswith("/fiducials"))
             rows = ((schema, strip_device_topic_prefix(topic, self._device), msg)
@@ -949,28 +1172,23 @@ class Session:
         only, from the summaries already parsed at construction (no extra I/O,
         no message scan, no interpretation).
 
-        One `StreamSummary` per input stream, in constructor order; within each,
-        the files in read order (by first-message time). Each `FileSummary`
+        One `StreamSummary` per input stream, in constructor order. Known files
+        follow recording/time order; wholly unknown files retain their original
+        input slots. This is inventory order, not an inferred ordinal. Each `FileSummary`
         carries the file's size/status/message-count/time-bounds and the
         metadata-record NAMES it holds — enough for a caller to fingerprint the
         inputs or decide which files' metadata it wants to read, without this
         layer knowing what any of it means.
         """
         out: list[StreamSummary] = []
-        for members, origin in zip(self._streams, self._stream_origin, strict=True):
-            files = tuple(
-                FileSummary(
-                    path=str(self._files[i]),
-                    size=self._files[i].stat().st_size,
-                    status="truncated" if self._index[i].truncated else "ok",
-                    messages=sum(self._index[i].counts.values()),
-                    start_ns=self._index[i].start_ns,
-                    end_ns=self._index[i].end_ns,
-                    metadata_names=self._index[i].metadata_names,
-                )
-                for i in members
+        for inventory, origin in zip(self._inventory, self._stream_origin, strict=True):
+            order = _inventory_order(
+                [summary.start_ns for summary in inventory],
+                [summary.end_ns for summary in inventory],
+                [self._rotation_ids.get(Path(summary.path)) for summary in inventory],
+                [origin] * len(inventory),
             )
-            out.append(StreamSummary(origin=origin, files=files))
+            out.append(StreamSummary(origin=origin, files=tuple(inventory[i] for i in order)))
         return out
 
     # --- per-frame exposure (frame_info), attached to every Frame ------- #
@@ -1050,13 +1268,15 @@ class Session:
         extrinsics are picked from. Require the calibration topic suffix too.
         """
         out = []
-        for idx in self._index:
+        for idx in self._all_index.values():
             for topic, schema, _n in idx.topics():
-                if schema in _CALIB_SCHEMAS and topic.endswith(_CALIB_SUFFIXES):
+                if _is_calibration_topic(topic, schema):
                     out.append(topic)
         return sorted(set(out))
 
-    def _read_calibration(self) -> Calibration:
+    def _read_calibration(
+        self, rows: Iterable[tuple[str, str, object]] | None = None,
+    ) -> Calibration:
         cams: dict[str, CameraCalib] = {}
         stereo_R = stereo_T = None
         baseline = cam_imu_dt = imu_rate = None
@@ -1065,7 +1285,7 @@ class Session:
         if not want:
             return Calibration(cams=cams)
         seen_tf: dict[str, tuple] = {}
-        for schema_name, topic, msg in self._iter_calib(want):
+        for schema_name, topic, msg in (self._iter_calib(want) if rows is None else rows):
             canon = strip_device_topic_prefix(topic, self._device)
             if canon is None:
                 continue
@@ -1137,40 +1357,102 @@ class Session:
         """
         want = set(want_topics)
         seen: set[str] = set()
-        pairs = list(zip(self._files, self._index, strict=True))
-        for path, idx in sorted(pairs, key=lambda pi: pi[1].truncated):
+        if not want:
+            return
+        # Establish the raw capture even when calibration is requested first.
+        capture_ids = {0: self.metadata.capture.get("id")} if self._best_effort else {}
+        for path, idx in self._metadata_candidates():
             here = {t for (t, _s, _n) in idx.topics()} & want
             if here <= seen:   # nothing this file adds (empty set included)
                 continue
-            for schema, channel, msg in self._read_messages(
-                    path, topics=sorted(here - seen)):
-                if schema is None or channel.topic in seen:
-                    continue
-                proto = message_class(schema.name)()
-                proto.ParseFromString(msg.data)
-                yield schema.name, channel.topic, proto
-                seen.add(channel.topic)
-                if here <= seen:
-                    # Everything this file can contribute, contributed. A recording
-                    # republishes its calibration once per chunk — 131 times per
-                    # topic on a real session — and without this the loop runs the
-                    # file to exhaustion, decompressing every chunk that carries one
-                    # so `_read_calibration` can discard 650 of 655 messages.
-                    break
+            pending: dict[str, tuple[str, str, object]] = {}
+            origin = self._source_origin[path]
+            candidate_id = None
+            try:
+                if self._best_effort:
+                    if idx.metadata_names is None or CAPTURE_METADATA in idx.metadata_names:
+                        candidate_id = self._read_capture_metadata(path).get("id")
+                    if path in self._corrupt:
+                        continue
+                    if (capture_ids.get(origin) and candidate_id
+                            and capture_ids[origin] != candidate_id):
+                        continue
+                for schema, channel, msg in self._read_messages(
+                        path, topics=sorted(here - seen)):
+                    if schema is None or channel.topic in seen or channel.topic in pending:
+                        continue
+                    proto = message_class(schema.name)()
+                    proto.ParseFromString(msg.data)
+                    if self._best_effort:
+                        canon = strip_device_topic_prefix(channel.topic, self._device)
+                        if canon is not None:
+                            _validate_calib_record(schema.name, canon, proto)
+                    pending[channel.topic] = (schema.name, channel.topic, proto)
+                    if here <= seen | pending.keys():
+                        # Everything this file can contribute, contributed. A recording
+                        # republishes its calibration once per chunk — 131 times per
+                        # topic on a real session — and without this the loop runs the
+                        # file to exhaustion, decompressing every chunk that carries one
+                        # so `_read_calibration` can discard 650 of 655 messages.
+                        break
+            except DATA_ERRORS as exc:
+                if not self._best_effort or not self._recovery.is_data_error(exc):
+                    raise
+                self._skip_shard(path, exc)
+                continue
+            if pending:
+                if candidate_id and not capture_ids.get(origin):
+                    capture_ids[origin] = candidate_id
+                    if origin == 0:
+                        self._metadata = replace(
+                            self.metadata, capture={**self.metadata.capture, "id": candidate_id})
+                self._metadata_fallback(path, "calibration recovered from a healthy sibling")
+            for topic, row in pending.items():
+                seen.add(topic)
+                yield row
             if seen >= want:
                 return
+        if self._best_effort and seen != want:
+            raise RecordingReadError(
+                "session", f"declared calibration topics are unavailable: {sorted(want - seen)}")
+
+    def _read_capture_metadata(self, path: Path) -> dict[str, str]:
+        """Read one candidate transactionally before committing its contribution."""
+        capture: dict[str, str] = {}
+        for md in self._iter_file_metadata(path):
+            if md.name == CAPTURE_METADATA and not capture:
+                capture = dict(md.metadata)
+                if not self._best_effort:
+                    break
+        return capture
 
     def _read_metadata(self) -> SessionMeta:
         capture: dict[str, str] = {}
-        for path in self._files:
-            for md in self._iter_file_metadata(path):
-                if md.name == CAPTURE_METADATA:
-                    capture = dict(md.metadata)
-                    break
-            if capture:
+        for path, _idx in self._metadata_candidates():
+            if self._best_effort and self._source_origin[path] != 0:
+                continue
+            pending: dict[str, str] = {}
+            try:
+                pending = self._read_capture_metadata(path)
+            except DATA_ERRORS as exc:
+                if not self._best_effort or not self._recovery.is_data_error(exc):
+                    raise
+                self._skip_shard(path, exc)
+                continue
+            if pending:
+                capture = pending
+                self._metadata_fallback(path, "capture metadata recovered from a healthy sibling")
                 break
-        starts = [i.start_ns for i in self._index if i.start_ns is not None]
-        ends = [i.end_ns for i in self._index if i.end_ns is not None]
+        if (self._best_effort and not capture
+                and any(self._source_origin[path] == 0
+                        and CAPTURE_METADATA in (idx.metadata_names or ())
+                        for path, idx in self._all_index.items())):
+            raise RecordingReadError(
+                "session", "declared capture metadata is unavailable in all recording shards")
+        starts = [i.start_ns for i in self._index
+                  if i.path not in self._corrupt and i.start_ns is not None]
+        ends = [i.end_ns for i in self._index
+                if i.path not in self._corrupt and i.end_ns is not None]
         return SessionMeta(
             device=self._device,
             start_ns=min(starts) if starts else None,
@@ -1189,6 +1471,7 @@ class Session:
         gpu: bool = False,
         raw: bool | Collection[str] = False,
         parallel_decode: bool = False,
+        attach_exposure: bool = True,
     ) -> Iterator[Element]:
         """Yield ``Frame | ImuSample | Record`` in strict capture-time order.
 
@@ -1268,7 +1551,7 @@ class Session:
         # the check above has already excused.
         exposure_cameras = frozenset()
         explicit_info = set()
-        if not raw_all:
+        if not raw_all and attach_exposure:
             selected = (want if want is not None else
                         {t.topic for t in self.topics() if t.schema_name in _DECODABLE})
             exposure_cameras = self._exposure_cams() & (selected - raw_set)
@@ -1318,7 +1601,10 @@ class Session:
         context_ns = max(1_000_000_000, reorder_ns) if exposure_cameras else reorder_ns
         end_read = None if end_ns is None else end_ns + context_ns
         start_read = None if start_ns is None else start_ns - reorder_ns
-        info_start = None if start_ns is None else start_ns - context_ns
+        # Best-effort reads must not traverse an arbitrarily old broken island
+        # for an IMU bundle. Strict reads retain their unrestricted offset support.
+        early_context_ns = max(context_ns, 2_000_000_000) if self._best_effort else context_ns
+        info_start = None if start_ns is None else start_ns - early_context_ns
 
         def _one_stream(members: list[int]) -> Iterator[tuple[Ns, Ns, Element]]:
             state = None
@@ -1326,17 +1612,37 @@ class Session:
             for i, file_want in self._window_members(
                     members, start_read, end_read, want, raw_all, raw_set, info_start):
                 idx = self._index[i]
+                if idx.path in self._corrupt:
+                    state = previous = None
+                    continue
                 rotation = self._rotation_ids[idx.path]
-                continuing = (rotation is not None and rotation[2] and previous is not None and
+                continuing = (not idx.truncated and rotation is not None
+                              and rotation[2] and previous is not None and
                               rotation[0] == previous[0] and rotation[1] == previous[1] + 1)
                 if not continuing:
                     if state is not None and "flush" in state:
                         yield from state["flush"]()
                     state = {} if rotation is not None and not raw_all else None
-                yield from self._iter_file(
-                    self._files[i], idx, file_want, make_decoders, raw_all,
-                    end_ns=end_read, raw_set=raw_set, decoder_state=state)
-                previous = rotation
+                last_good = None
+                try:
+                    for row in self._iter_file(
+                        self._files[i], idx, file_want, make_decoders, raw_all,
+                        end_ns=end_read, raw_set=raw_set, decoder_state=state,
+                    ):
+                        last_good = row[1]
+                        yield row
+                except DATA_ERRORS as exc:
+                    if not self._best_effort or not self._recovery.is_data_error(exc):
+                        raise
+                    self._skip_shard(idx.path, exc, last_good_ns=last_good)
+                    state = previous = None
+                    continue
+                if idx.truncated:
+                    if state is not None and "flush" in state:
+                        yield from state["flush"]()
+                    state = previous = None
+                else:
+                    previous = rotation
             if state is not None and "flush" in state:
                 yield from state["flush"]()
 
@@ -1378,6 +1684,8 @@ class Session:
         }
 
     def _early_topics(self, idx, want, raw_set, info_start):
+        if self._best_effort and not _spans_window(idx, info_start, None):
+            return set()
         selected = set(self._wanted_prefixed(idx, want))
         # IMU offsets have no schema upper bound; a bundle in an old shard can
         # still emit in-window samples. Read those topics without old video.
@@ -1397,12 +1705,16 @@ class Session:
         chains = []
         previous = None
         for i in members:
-            rotation = self._rotation_ids[self._index[i].path]
-            if (rotation is None or not rotation[2] or previous is None
+            idx = self._index[i]
+            if idx.path in self._corrupt:
+                previous = None
+                continue
+            rotation = self._rotation_ids[idx.path]
+            if (idx.truncated or rotation is None or not rotation[2] or previous is None
                     or rotation[0] != previous[0] or rotation[1] != previous[1] + 1):
                 chains.append([])
             chains[-1].append(i)
-            previous = rotation
+            previous = None if idx.truncated else rotation
         selected = {}
         for chain in chains:
             overlaps = [pos for pos, i in enumerate(chain)
@@ -1424,6 +1736,8 @@ class Session:
         if start_ns is not None and not raw_all:
             for i in members:
                 idx = self._index[i]
+                if idx.path in self._corrupt:
+                    continue
                 if i in selected or _spans_window(idx, start_ns, end_ns):
                     continue
                 if idx.end_ns is not None and idx.end_ns < start_ns:
@@ -1441,21 +1755,29 @@ class Session:
             return first
         for pos in range(first, -1, -1):
             idx = self._index[chain[pos]]
+            if idx.path in self._corrupt or idx.truncated:
+                return pos + 1 if pos < first else first
             names = {topic: strip_device_topic_prefix(topic, self._device)
                      for topic, schema, count in idx.topics()
                      if count and schema == VIDEO_SCHEMA
                      and strip_device_topic_prefix(topic, self._device) in needed}
             if not names:
                 continue
-            for _schema, channel, msg in self._read_messages(
-                    idx.path, topics=list(names), end_ns=start_ns + 1):
-                if names[channel.topic] not in needed:
-                    continue
-                video = message_class(VIDEO_SCHEMA).FromString(msg.data)
-                if is_keyframe(video.format, video.data):
-                    needed.discard(names[channel.topic])
-                    if not needed:
-                        return pos
+            try:
+                for _schema, channel, msg in self._read_messages(
+                        idx.path, topics=list(names), end_ns=start_ns + 1):
+                    if names[channel.topic] not in needed:
+                        continue
+                    video = message_class(VIDEO_SCHEMA).FromString(msg.data)
+                    if is_keyframe(video.format, video.data):
+                        needed.discard(names[channel.topic])
+                        if not needed:
+                            return pos
+            except DATA_ERRORS as exc:
+                if not self._best_effort or not self._recovery.is_data_error(exc):
+                    raise
+                self._skip_shard(idx.path, exc)
+                return pos + 1 if pos < first else first
         return 0
 
     def _rotation_identity(self, idx: _FileIndex) -> _RotationIdentity | None:
@@ -1463,7 +1785,11 @@ class Session:
             return None
         rows = [m.metadata for m in self._iter_file_metadata(idx.path)
                 if m.name == ROTATION_METADATA]
-        return _rotation_from_metadata(rows, idx.path)
+        try:
+            return _rotation_from_metadata(rows, idx.path)
+        except ValueError as exc:
+            # This pure validator raises only for malformed rotation identities.
+            raise RecordingCorruption(str(exc)) from exc
 
     def _wanted_prefixed(
         self, idx: _FileIndex, want: set[str] | None, raw_all: bool = False
@@ -1513,7 +1839,8 @@ class Session:
             t = msg.log_time
             yield t, t, Record(canon, t, schema.name, None, msg.data)
 
-    def _build_adapters(self, idx: _FileIndex, wanted: set[str], make_decoders) -> dict:
+    def _build_adapters(self, idx: _FileIndex, wanted: set[str], make_decoders,
+                        recovery: ReadRecovery | None = None) -> dict:
         """One adapter per schema this pass will meet, built before the first read.
 
         Video and stills are bound unconditionally and IN THAT ORDER: `flush`
@@ -1539,7 +1866,8 @@ class Session:
                 where=str(idx.path),
             )
 
-        ctx = AdapterContext(make_decoders=make_decoders, message_class_for=class_for)
+        ctx = AdapterContext(make_decoders=make_decoders, message_class_for=class_for,
+                             recovery=recovery)
         over = self._adapters
         adapters = {
             name: build_adapter(name, ctx, overrides=over) for name in _PREBUILT
@@ -1579,14 +1907,16 @@ class Session:
                    if strip_device_topic_prefix(t, self._device) not in raw_set}
         carry_video = decoder_state is not None and VIDEO_SCHEMA not in self._adapters
 
+        recovery = self._shard_recovery(path)
+
         def bind(proto):
             if not carry_video or proto.DESCRIPTOR.full_name != VIDEO_SCHEMA:
-                return make_decoders(proto)
-            emit, flush = make_decoders(proto, state=decoder_state)
+                return make_decoders(proto, recovery=recovery)
+            emit, flush = make_decoders(proto, state=decoder_state, recovery=recovery)
             decoder_state["flush"] = flush
             return emit, flush
 
-        adapters = self._build_adapters(idx, decoded, bind)
+        adapters = self._build_adapters(idx, decoded, bind, recovery)
         for schema, ch, msg in self._read_messages(
             path, topics=wanted, end_ns=end_ns):
             if schema is None:
@@ -1603,11 +1933,16 @@ class Session:
                 seqs = decoder_state.setdefault("sequences", {})
                 previous = seqs.get(canon)
                 if previous is not None and msg.sequence != (previous + 1) % (1 << 32):
-                    if "flush_topic" in decoder_state:
-                        yield from decoder_state["flush_topic"](canon)
-                    decoder_state.get("decoders", {}).pop(canon, None)
-                    decoder_state.get("formats", {}).pop(canon, None)
+                    if "reset_topic" in decoder_state:
+                        decoder_state["reset_topic"](canon)
+                    else:
+                        if "flush_topic" in decoder_state:
+                            yield from decoder_state["flush_topic"](canon)
+                        decoder_state.get("decoders", {}).pop(canon, None)
+                        decoder_state.get("formats", {}).pop(canon, None)
                 seqs[canon] = msg.sequence
+            if schema.name == VIDEO_SCHEMA:
+                recovery.message_sequence = msg.sequence
             yield from adapter.emit(msg.data, canon, msg.log_time)
         for name, adapter in adapters.items():
             if not carry_video or name != VIDEO_SCHEMA:
@@ -1640,19 +1975,27 @@ class Session:
             self._cadence[topic] = self._measure_cadence(topic)
         return self._cadence[topic]
 
-    def _measure_cadence(self, topic: str) -> KeyframeCadence | None:
+    def _measure_cadence(
+        self, topic: str, *, recovery: ReadRecovery | None = None,
+    ) -> KeyframeCadence | None:
         video = message_class(VIDEO_SCHEMA)()
         for path, prefixed in self._video_files(topic):
             stamps: list[Ns] = []
             positions: list[int] = []
-            for n, (t_ns, key) in enumerate(
-                self._iter_video_aus(path, prefixed, topic, video)
-            ):
-                if key:
-                    stamps.append(t_ns)
-                    positions.append(n)
-                if len(stamps) >= _CADENCE_KEYFRAMES or n + 1 >= _CADENCE_AUS:
-                    break
+            try:
+                for n, (t_ns, key) in enumerate(
+                    self._iter_video_aus(path, prefixed, topic, video, recovery=recovery)
+                ):
+                    if key:
+                        stamps.append(t_ns)
+                        positions.append(n)
+                    if len(stamps) >= _CADENCE_KEYFRAMES or n + 1 >= _CADENCE_AUS:
+                        break
+            except DATA_ERRORS as exc:
+                if not self._best_effort or not self._recovery.is_data_error(exc):
+                    raise
+                self._skip_shard(path, exc)
+                continue
             if len(stamps) < 2:
                 continue  # a chunk shorter than one GOP; try the next
             period_ns = int(round(float(np.median(np.diff(stamps)))))
@@ -1674,6 +2017,8 @@ class Session:
         the chunks it overlaps rather than all of them.
         """
         for path, idx in zip(self._files, self._index, strict=True):
+            if path in self._corrupt:
+                continue
             prefixed = self._video_topic_in(idx, topic)
             if prefixed is None or not _spans_window(idx, start_ns, end_ns):
                 continue
@@ -1682,6 +2027,7 @@ class Session:
     def _iter_video_aus(
         self, path: Path, prefixed: str, canon: str, video, *,
         start_ns: Ns | None = None, end_ns: Ns | None = None,
+        recovery: ReadRecovery | None = None,
     ) -> Iterator[tuple[Ns, bool]]:
         """Yield ``(t_ns, is_keyframe)`` per access unit of one file's video topic.
 
@@ -1697,10 +2043,26 @@ class Session:
         read and discarded (a truncated file filters per message — it has no
         index to skip by).
         """
+        context = recovery or self._shard_recovery(path)
         messages = self._read_messages(
-            path, topics=[prefixed], start_ns=start_ns, end_ns=end_ns)
+            path, topics=[prefixed], start_ns=start_ns, end_ns=end_ns,
+            validate_crcs=context.best_effort)
         for _schema, _ch, msg in messages:
-            video.ParseFromString(msg.data)
+            context.message_sequence = msg.sequence
+            try:
+                video.ParseFromString(msg.data)
+            except DecodeError as exc:
+                if not context.best_effort:
+                    raise
+                context.event(CorruptEvent.VIDEO_AU_PROTOBUF_DROPPED,
+                              topic=canon, timestamp_ns=msg.log_time, exc=exc,
+                              sequence=msg.sequence)
+                continue
+            if context.best_effort and video.format.lower() not in decodable_formats():
+                context.event(CorruptEvent.VIDEO_AU_CODEC_DROPPED, topic=canon,
+                              timestamp_ns=msg.log_time, sequence=msg.sequence,
+                              detail=f"unknown video codec {video.format!r}")
+                continue
             key = is_keyframe(video.format, video.data)
             if key is None:
                 # A property of the codec, so in practice this fires on the
@@ -1720,6 +2082,8 @@ class Session:
         not prevent the MCAP reader's linear fallback during calibration lookup.
         Open with ``require_index=True`` to also prevent construction-time scans.
         """
+        if self._corrupt:
+            raise RecordingReadError("session", "sparse reads cannot skip corrupt shards")
         for path, idx in zip(self._files, self._index, strict=True):
             if not idx.chunk_indexed:
                 raise ValueError(f"{path}: sparse reads require MCAP chunk indexes")
@@ -1744,6 +2108,7 @@ class Session:
             raise ValueError("keyframe_records: need distinct video topics")
         if start_ns >= end_ns:
             raise ValueError("keyframe_records: require start_ns < end_ns")
+        self.require_chunk_indexes()
         for topic in topics:
             self._require_video_topic(topic)
         sources = []
@@ -1754,8 +2119,6 @@ class Session:
                      if (p := self._video_topic_in(idx, t)) is not None}
             if not names:
                 continue
-            if not idx.chunk_indexed:
-                raise ValueError(f"{path}: sparse reads require MCAP chunk indexes")
             sources.append(self._keyframe_records_file(
                 path, names, start_ns, end_ns))
         return self._merge_keyframe_records(sources)
@@ -1820,6 +2183,7 @@ class Session:
         end_ns: Ns | None = None,
         gray: bool = False,
         gpu: bool = False,
+        attach_exposure: bool = True,
     ) -> Iterator[Frame]:
         """Every n-th keyframe of ONE video topic, decoding nothing else.
 
@@ -1845,7 +2209,8 @@ class Session:
         GOP length.
 
         `gray` / `gpu` select the same decoders `stream()` uses, and every frame
-        carries the same `t_ns`, `frame_id` and `exposure` it would there. The
+        carries the same `t_ns`, `frame_id` and `exposure` it would there. With
+        ``attach_exposure=False``, no frame_info track is read or parsed. The
         window is applied to the AU before the count, so `start_ns` anchors the
         phase at the window rather than slicing a stream-wide one; the keyframe
         count itself runs across the session's chunks, so a chunk boundary does not
@@ -1855,6 +2220,12 @@ class Session:
         message. A chunk seam that hands time back (`_seam_slack`) can therefore
         show up as a non-monotone `t_ns` here rather than being smoothed — visible
         in the stamps, which is the honest failure for a consumer that cares.
+
+        ``on_event`` runs synchronously on the consuming thread: start, frame
+        yields, then complete or (for a data failure) abort, before the next start.
+        Best-effort abort restores the sampling phase. Already yielded frames
+        cannot be retracted; transactional consumers must stage them until complete.
+        Closing early is not corruption and may leave the last start unterminated.
         """
         if every_n < 1:
             raise ValueError(f"keyframe_stream: every_n must be >= 1, got {every_n}")
@@ -1864,18 +2235,21 @@ class Session:
         # mistyped topic is the likely error and should not surface an hour in.
         return self._keyframe_frames(
             topic, every_n=every_n, start_ns=start_ns, end_ns=end_ns,
-            make_decoders=self._decoder_binder(gray, gpu, "keyframe_stream"),
+            make_decoders=self._decoder_binder(gray, gpu, "keyframe_stream",
+                                               attach_exposure=attach_exposure),
         )
 
     def _keyframe_frames(
         self, topic: str, *, every_n: int, start_ns: Ns | None, end_ns: Ns | None,
         make_decoders, progress: _KeyframeProgress | None = None,
+        recovery: ReadRecovery | None = None,
     ) -> Iterator[Frame]:
         own_progress = progress is None
         if progress is None:
             progress = _KeyframeProgress()
         # ONE counter for the whole call: a per-file one would restart the phase at
         # every chunk boundary, a re-phase the caller never asked for.
+        attempted = completed = False
         for path, prefixed in self._video_files(
             topic, start_ns=start_ns, end_ns=end_ns
         ):
@@ -1886,19 +2260,49 @@ class Session:
             # worth of bytes — so RSS climbs unbounded and a long multi-shard read
             # OOMs. Fresh per shard bounds it to one shard, released at the seam.
             # `flush()` still matters: NVDEC holds frames in flight per chunk.
+            attempted = True
             video = message_class(VIDEO_SCHEMA)()
-            emit, flush = make_decoders(video)
-            for _t_ns, key in self._iter_video_aus(
-                path, prefixed, topic, video, start_ns=start_ns, end_ns=end_ns
-            ):
-                progress.aus += 1
-                if not key:
-                    continue
-                take = progress.seen % every_n == 0
-                progress.seen += 1
-                if take:
-                    yield from (el for _t, _arrival, el in emit(topic, _t_ns))
-            yield from (el for _t, _arrival, el in flush())
+            context = recovery or self._shard_recovery(path)
+            snapshot = progress.seen, progress.aus
+            last_good = None
+            context.notify(ShardBoundary(context.source, "start"))
+            try:
+                emit, flush = make_decoders(video, recovery=context)
+                for _t_ns, key in self._iter_video_aus(
+                    path, prefixed, topic, video, start_ns=start_ns, end_ns=end_ns,
+                    recovery=context,
+                ):
+                    progress.aus += 1
+                    if not key:
+                        continue
+                    take = progress.seen % every_n == 0
+                    progress.seen += 1
+                    if take:
+                        for _t, _arrival, el in emit(topic, _t_ns):
+                            if isinstance(el, PendingFrame):
+                                el = el.resolve()
+                                if el is None:
+                                    continue
+                            last_good = el.t_ns
+                            yield el
+                for _t, _arrival, el in flush():
+                    if isinstance(el, PendingFrame):
+                        el = el.resolve()
+                        if el is None:
+                            continue
+                    last_good = el.t_ns
+                    yield el
+            except DATA_ERRORS as exc:
+                if not self._best_effort or not context.is_data_error(exc):
+                    raise
+                progress.seen, progress.aus = snapshot
+                context.notify(ShardBoundary(context.source, "abort"))
+                self._skip_shard(path, exc, last_good_ns=last_good)
+                continue
+            context.notify(ShardBoundary(context.source, "complete"))
+            completed = True
+        if self._best_effort and attempted and not completed:
+            raise RecordingReadError("session", "no readable matching MCAP shards")
         if own_progress:
             # Access units, but not one of them classified as a keyframe. Yielding
             # nothing would be indistinguishable from an empty recording, and this
@@ -1976,7 +2380,7 @@ class Session:
         return track.at(t_ns) if track else None
 
     def _decoder_binder(self, gray: bool, gpu: bool, what: str, *, attach_exposure=True,
-                        pool: DecodePool | None = None):
+                        pool: DecodePool | None = None, recovery: ReadRecovery | None = None):
         """Resolve the decode backend ONCE -> a ``video`` proto -> ``(emit, flush)``.
 
         Both read paths bind a per-chunk decoder pair from the same two flags, and
@@ -1986,24 +2390,89 @@ class Session:
         """
         if gpu and gray:
             raise ValueError(f"{what}(gpu=True) decodes RGB only; gray is CPU-path")
-        if gpu:
-            return lambda proto, *, state=None: self._gpu_video_decoders(
-                proto, attach_exposure=attach_exposure, state=state)
-        pixel_format = "gray" if gray else "rgb24"
-        return lambda proto, *, state=None: cpu_video_decoders(
-            proto, pixel_format, self._exposure_at if attach_exposure else None,
-            state=state, pool=pool)
+        def bind(proto, *, state=None, recovery=recovery):
+            if gpu:
+                kwargs = {"recovery": recovery} if recovery and recovery.best_effort else {}
+                return self._gpu_video_decoders(
+                    proto, attach_exposure=attach_exposure, state=state, **kwargs)
+            pixel_format = "gray" if gray else "rgb24"
+            return cpu_video_decoders(
+                proto, pixel_format, self._exposure_at if attach_exposure else None,
+                state=state, pool=pool, recovery=recovery)
 
-    def _gpu_video_decoders(self, video, *, attach_exposure=True, state=None):
+        return bind
+
+    def _gpu_video_decoders(self, video, *, attach_exposure=True, state=None,
+                            recovery: ReadRecovery | None = None):
         """Per-camera NVDEC decoders: device RGB frames self-timestamped by PTS."""
+        from ._decode import VideoBitstreamError, VideoCodecError
         from ._gpu_decode import NvDecoder
 
         state = {} if state is None else state
         decoders = state.setdefault("decoders", {})
         frame_ids = state.setdefault("frame_ids", {})
         formats = state.setdefault("formats", {})
+        waiting = state.setdefault("corrupt_waiting", set())
+        last_good = state.setdefault("last_good", {})
+        sources = state.setdefault("message_sources", {})
+        unknown_sources = state.setdefault("unknown_message_sources", set())
+
+        def remember_source(canon, t):
+            if recovery is None or canon in unknown_sources:
+                return
+            pending = sources.setdefault(canon, deque(maxlen=64))
+            # PTS identifies a pending packet only while unique and retained.
+            if len(pending) == pending.maxlen or any(stamp == t for stamp, _, _ in pending):
+                pending.clear()
+                unknown_sources.add(canon)
+                return
+            pending.append((t, recovery.message_sequence, recovery))
+
+        def take_source(canon, pts):
+            for i, (stamp, sequence, context) in enumerate(sources.get(canon, ())):
+                if stamp == pts:
+                    del sources[canon][i]
+                    return sequence, context
+            return None, recovery
+
+        def recovered(canon, pts):
+            sequence, context = take_source(canon, pts)
+            if canon in waiting:
+                waiting.remove(canon)
+                context.event(CorruptEvent.VIDEO_AU_DECODE_RECOVERED,
+                              topic=canon, timestamp_ns=pts, sequence=sequence)
+
+        def dropped(canon, t, exc, code):
+            decoders.pop(canon, None)
+            formats.pop(canon, None)
+            sources.pop(canon, None)
+            unknown_sources.discard(canon)
+            waiting.add(canon)
+            recovery.event(code, topic=canon, timestamp_ns=t, exc=exc,
+                           last_good_ns=last_good.get(canon),
+                           sequence=recovery.message_sequence)
+            if code != CorruptEvent.VIDEO_AU_DECODE_RESET:
+                recovery.event(CorruptEvent.VIDEO_AU_DECODE_RESET, topic=canon,
+                               timestamp_ns=t, last_good_ns=last_good.get(canon),
+                               sequence=recovery.message_sequence)
+
+        def drop(canon, t, exc):
+            dropped(canon, t, exc, CorruptEvent.VIDEO_AU_PROTOBUF_DROPPED)
+            yield from ()
 
         def emit(canon: str, t: Ns) -> Iterator[tuple[Ns, Ns, Element]]:
+            if canon in waiting:
+                key = is_keyframe(video.format, video.data)
+                if key is None:
+                    if video.format.lower() in decodable_formats():
+                        raise VideoCodecError(
+                            f"cannot recover {video.format!r} on {canon}: "
+                            "no independent-keyframe parser")
+                    dropped(canon, t, VideoCodecError(f"unsupported format {video.format!r}"),
+                            CorruptEvent.VIDEO_AU_CODEC_DROPPED)
+                    return
+                if not key:
+                    return
             dec = decoders.get(canon)
             if dec is not None and formats.get(canon) != (video.format, video.frame_id):
                 yield from flush_topic(canon)
@@ -2014,13 +2483,32 @@ class Session:
                 if (video.format.lower() in KEYFRAME_FORMATS and
                         not is_keyframe(video.format, video.data)):
                     return
+                try:
+                    dec = NvDecoder(video.format)
+                except VideoCodecError as exc:
+                    if not recovery or not recovery.best_effort:
+                        raise
+                    dropped(canon, t, exc, CorruptEvent.VIDEO_AU_CODEC_DROPPED)
+                    return
                 formats[canon] = (video.format, video.frame_id)
-                dec = decoders[canon] = NvDecoder(video.format)
+                decoders[canon] = dec
+                sources.pop(canon, None)
+                unknown_sources.discard(canon)
             frame_ids[canon] = video.frame_id
             # The decoder is deep-pipelined, so the frame coming out is an
             # EARLIER one than the AU going in: `pts` is its own stamp, `t` the
             # current AU's arrival.
-            for pts, img, ev in dec.decode(video.data, t):
+            remember_source(canon, t)
+            try:
+                frames = dec.decode(video.data, t)
+            except VideoBitstreamError as exc:
+                if not recovery or not recovery.best_effort:
+                    raise
+                dropped(canon, t, exc, CorruptEvent.VIDEO_AU_DECODE_RESET)
+                return
+            for pts, img, ev in frames:
+                recovered(canon, pts)
+                last_good[canon] = pts
                 exposure = self._exposure_at(canon, pts) if attach_exposure else None
                 yield pts, t, Frame(canon, pts, img, frame_ids[canon],
                                     event=ev, exposure=exposure)
@@ -2030,6 +2518,8 @@ class Session:
             if dec is None:
                 return
             for pts, img, ev in dec.flush():
+                recovered(canon, pts)
+                last_good[canon] = pts
                 exposure = self._exposure_at(canon, pts) if attach_exposure else None
                 yield pts, pts, Frame(canon, pts, img, frame_ids[canon],
                                       event=ev, exposure=exposure)
@@ -2039,6 +2529,8 @@ class Session:
                 yield from flush_topic(canon)
 
         state["flush_topic"] = flush_topic
+        if recovery is not None and recovery.best_effort:
+            emit.drop = drop
 
         return emit, flush
 
@@ -2046,6 +2538,20 @@ class Session:
 # --------------------------------------------------------------------------- #
 # module helpers
 # --------------------------------------------------------------------------- #
+def _is_calibration_topic(topic: str, schema: str) -> bool:
+    return schema in _CALIB_SCHEMAS and topic.endswith(_CALIB_SUFFIXES)
+
+
+def _logical_shard_keys(groups: Sequence[Sequence[Path]]) -> dict[Path, str]:
+    """Keep event identities independent of local materialization directories."""
+    counts = Counter(path.name for group in groups for path in group)
+    return {
+        path: (path.name if counts[path.name] == 1
+               else f"stream-{stream}/part-{part}/{path.name}")
+        for stream, group in enumerate(groups) for part, path in enumerate(group)
+    }
+
+
 def _expand_sources(sources: Sequence[Path | str]) -> list[Path]:
     files: list[Path] = []
     for s in sources:
@@ -2077,6 +2583,37 @@ def _spans_window(idx: _FileIndex, start_ns: Ns | None, end_ns: Ns | None) -> bo
 def _cam_key(intrinsics_topic: str) -> str:
     """`/ego/camera/0/intrinsics` -> `/ego/camera/0` (the camera topic)."""
     return _strip_suffix(intrinsics_topic, "/intrinsics")
+
+
+def _validate_calib_record(schema_name: str, topic: str, m) -> None:
+    """Validate known numeric corruption before committing a shard's calibration."""
+    if schema_name == CAM_CALIB_SCHEMA:
+        for field, sizes in (("K", (9,)), ("R", (0, 9)), ("P", (0, 12))):
+            if len(getattr(m, field)) not in sizes:
+                raise RecordingCorruption(f"{topic}: invalid {field} matrix length")
+        for field in ("K", "D", "R", "P"):
+            if not np.all(np.isfinite(getattr(m, field))):
+                raise RecordingCorruption(f"{topic}: nonfinite {field} calibration values")
+    elif schema_name == FRAME_TF_SCHEMA:
+        if not m.ListFields():
+            if topic.endswith("/camera/0" + _EXTRINSICS_SUFFIX):
+                return
+            raise RecordingCorruption(f"{topic}: empty non-reference FrameTransform")
+        q, t = m.rotation, m.translation
+        quat = np.array([q.x, q.y, q.z, q.w])
+        if not np.all(np.isfinite(quat)):
+            raise RecordingCorruption(f"{topic}: nonfinite calibration quaternion")
+        with np.errstate(over="ignore", under="ignore"):
+            norm = np.linalg.norm(quat)
+        if not np.isfinite(norm) or norm == 0:
+            raise RecordingCorruption(f"{topic}: invalid calibration quaternion norm")
+        if not np.all(np.isfinite([t.x, t.y, t.z])):
+            raise RecordingCorruption(f"{topic}: nonfinite calibration translation")
+    elif schema_name == IMU_CALIB_SCHEMA:
+        values = [m.time_offset_to_cam0_s, m.update_rate_hz,
+                  m.accel_noise_density, m.gyro_noise_density]
+        if not np.all(np.isfinite(values)) or not np.isfinite(values[0] * 1e9):
+            raise RecordingCorruption(f"{topic}: nonfinite IMU calibration values")
 
 
 def _parse_camera_calib(intrinsics_topic: str, m) -> CameraCalib:
