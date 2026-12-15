@@ -6,6 +6,13 @@ bump the MINOR version.
 
 ## Unreleased
 
+### Ingest API: request ids in upload reports
+
+An upload report event (`docs/protocol/ingest-api.md` §4.7) gains an optional
+`request_id`: the id the server gave the failed request (`cf-ray` on Cloudflare
+R2, `x-amz-request-id` on S3, and so on), which is what a store's support needs
+to investigate a failure. Optional: older rigs omit it, older services ignore it.
+
 ### Plugins (ABI 0, preview)
 
 A device can run one user-installed WebAssembly plugin, with the phone app's

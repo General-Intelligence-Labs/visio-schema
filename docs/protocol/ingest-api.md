@@ -705,9 +705,10 @@ Each upload run (§3.2) gets a new `run_id`, and each report in a run a higher
   "viewers": 1,
   "events": [
     { "run_seconds": 398.1, "kind": "request_error", "operation": "put",
-      "error": "connection_closed", "attempt": 5,
-      "file": "ego_0000.mcap", "sent_bytes": 57671680,
-      "detail": "curl: (56) Failure when receiving data from the peer" }
+      "error": "server", "status": 500, "attempt": 5,
+      "file": "ego_0000.mcap", "sent_bytes": 273364793,
+      "detail": "PUT returned HTTP 500 InternalError",
+      "request_id": "a6a0c0874a271f2f-HKG" }
   ]
 }
 ```
@@ -739,6 +740,7 @@ Each event:
 | `attempt` | Which attempt at this file or call this was, from 1. |
 | `file`, `sent_bytes` | For `put`: the file, and how many of its bytes were sent before the attempt ended. |
 | `detail` | The rig's own message, at most 200 characters, e.g. curl's error text. For people, not for parsing. |
+| `request_id` | The id the server gave this request, when a response arrived: for a `put`, the store's (`cf-ray` on Cloudflare R2, `x-amz-request-id` on AWS S3 and MinIO, `x-oss-request-id` on Aliyun OSS, `x-cos-request-id` on Tencent COS, `x-ms-request-id` on Azure); for a call to your service, its `X-Request-Id`, if it sends one. At most 128 characters; `null` when no response arrived or it carried none. It is what the store's support needs to look the failure up. |
 
 A request is at most 16 KiB. Send fields the rig cannot fill as `null`, rather
 than leaving them out.
