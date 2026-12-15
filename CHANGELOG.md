@@ -6,6 +6,11 @@ bump the MINOR version.
 
 ## Unreleased
 
+### Fan speed telemetry
+
+Add optional `SystemHealth.fan_rpm` telemetry. A present zero is a valid
+tachometer reading.
+
 ### Plugins (ABI 0, preview)
 
 A device can run one user-installed WebAssembly plugin, with the phone app's
