@@ -33,6 +33,7 @@ import {
   type RecordingFileOpen,
   type RecordingsList,
 } from '../gen/visio_schema/v1/control/command_result_pb.js';
+import { NANOPB_MAX_SIZE } from '../gen/visio_schema/wire/nanopb_bounds.js';
 
 /** Where current firmware's file sender listens (the open reports the port). */
 export const DEFAULT_PORT = 50002;
@@ -46,11 +47,23 @@ export const MAX_OPENS_WITHOUT_PROGRESS = 5;
  */
 export const PULL_QUIESCE_RULES = ['**/camera/*', '**/imu/*/raw', '**/imu/*/quat', '**/audio/*'] as const;
 /**
- * Names and the cursor are capped at 63 UTF-8 bytes (nanopb max_size:64). An
- * oversized string fails the device's whole decode and it answers nothing, so
- * the cap is enforced before anything is sent.
+ * Names and the cursor share one cap: the smallest nanopb max_size among their
+ * fields, less its NUL (63 UTF-8 bytes). An oversized string fails the device's
+ * whole decode and it answers nothing, so the cap is enforced before anything
+ * is sent.
  */
-export const MAX_NAME_BYTES = 63;
+export const MAX_NAME_BYTES =
+  Math.min(
+    ...(
+      [
+        'visio_schema.v1.control.ListRecordings.cursor',
+        'visio_schema.v1.control.ListRecordings.session_name',
+        'visio_schema.v1.control.OpenRecordingFile.session_name',
+        'visio_schema.v1.control.OpenRecordingFile.file_name',
+        'visio_schema.v1.control.DeleteRecording.session_name',
+      ] as const
+    ).map((field) => NANOPB_MAX_SIZE[field]),
+  ) - 1;
 
 /** The device refused (`code` = CommandResult.errorCode), or a pull could not finish. */
 export class RecordingsError extends Error {

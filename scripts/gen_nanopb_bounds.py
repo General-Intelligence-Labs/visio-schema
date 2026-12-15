@@ -14,7 +14,9 @@ number; this makes the options file the only place one is written.
 
 `make gen` writes the Python module into the package
 (visio_schema/wire/nanopb_bounds.py, gitignored like the other generated
-bindings); a TypeScript client generates its own copy with --ts.
+bindings). `make gen-ts` writes the TypeScript one into the npm package
+(ts/src/gen/visio_schema/wire/nanopb_bounds.ts, committed like the rest of
+ts/src/gen), so a TypeScript client imports it rather than keeping a copy.
 
 Stdlib only, so a consumer can run it from a bare checkout.
 
@@ -73,7 +75,7 @@ def render_ts(bounds: dict[str, dict[str, int]]) -> str:
     lines = [
         "/**",
         f" * {_HEADER}",
-        " * Do not edit: regenerate it with that script's --ts.",
+        " * Do not edit: regenerate it with `make gen-ts`.",
         " *",
         " * NANOPB_MAX_SIZE counts a string's NUL, so its usable length is one less;",
         " * for a bytes field it is the capacity exactly. NANOPB_MAX_COUNT is a",
@@ -102,6 +104,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     for path, render in ((args.python, render_python), (args.ts, render_ts)):
         if path:
+            path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(render(bounds), encoding="utf-8")
     return 0
 

@@ -5,8 +5,9 @@
 #   make breaking  - check for wire-breaking changes vs main (skipped if
 #                    main doesn't exist yet, e.g. before first commit/push)
 #   make gen       - lint, then generate Python (full-protobuf) + C++ (nanopb)
-#   make gen-ts    - the npm package's TypeScript bindings (node; outside `gen`)
 #                    bindings IN-PACKAGE (python/visio_schema + cpp/generated_nanopb)
+#   make gen-ts    - the npm package's TypeScript bindings (node; outside `gen`)
+#   make ts-drift  - gen-ts, then fail if the committed TS bindings changed
 #   make test      - codegen sanity check: import every generated Python module
 #   make pytest    - run the Python codec tests (python/tests)
 #   make cpp       - build + run the C++ codec tests (cpp/)
@@ -40,13 +41,14 @@ NANOPB_OPTIONS := proto/nanopb.options
 NANOPB_WKT_INC := third_party/nanopb/generator/proto
 FOXGLOVE_PROTO := third_party/foxglove-sdk/schemas/proto
 
-.PHONY: lint breaking gen gen-ts ts-build ts-check ts-test test pytest tools-test cpp plugin-host wheel sdist dist clean help
+.PHONY: lint breaking gen gen-ts ts-drift ts-build ts-check ts-test test pytest tools-test cpp plugin-host wheel sdist dist clean help
 
 help:
 	@echo "make lint      - lint protos"
 	@echo "make breaking  - check for wire-breaking changes vs main"
 	@echo "make gen       - lint, then regenerate python/visio_schema + cpp/generated_nanopb bindings"
 	@echo "make gen-ts    - regenerate the npm package's TS bindings (needs node; NOT in the gen chain)"
+	@echo "make ts-drift  - gen-ts, then fail if ts/src/gen differs from what is committed (CI runs it)"
 	@echo "make ts-check  - type-check the npm package"
 	@echo "make ts-build  - build the npm package into ts/dist"
 	@echo "make ts-test   - replay the golden corpus through the TS driver"
@@ -130,6 +132,16 @@ $(TS_DIR)/node_modules:
 
 gen-ts: $(TS_DIR)/node_modules
 	cd $(TS_DIR) && npm run gen
+
+# ts/src/gen is COMMITTED -- consumers resolve this package straight out of the
+# repo -- so unlike the Python and C++ trees it can lag proto/ and
+# nanopb.options. This is the check CI runs; run it after changing either.
+# `git status`, not `git diff`: a new proto's bindings arrive untracked.
+ts-drift: gen-ts
+	@drift=$$(git status --porcelain -- ts/src/gen); [ -z "$$drift" ] || { \
+	  printf '%s\n' "$$drift"; \
+	  echo 'ts-drift: ts/src/gen differs from the commit; commit what gen-ts wrote'; \
+	  exit 1; }
 
 ts-check: $(TS_DIR)/node_modules
 	cd $(TS_DIR) && npm run type-check

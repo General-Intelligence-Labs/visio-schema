@@ -22,6 +22,14 @@ def test_the_module_is_what_the_options_file_says():
     assert Path(nanopb_bounds.__file__).read_text(encoding="utf-8") == expected
 
 
+def test_the_npm_package_ships_the_same_bounds():
+    # ts/src/gen is committed, so it can lag nanopb.options; this catches that
+    # in the Python suite, without the Node toolchain `make gen-ts` needs.
+    shipped = _golden.REPO / "ts/src/gen/visio_schema/wire/nanopb_bounds.ts"
+    expected = gen.render_ts(gen.parse(gen.OPTIONS.read_text(encoding="utf-8")))
+    assert shipped.read_text(encoding="utf-8") == expected, "run make gen-ts"
+
+
 def test_it_holds_the_bounds_clients_rely_on():
     assert nanopb_bounds.NANOPB_MAX_SIZE["visio_schema.v1.control.PluginCommand.data"] == 4096
     assert nanopb_bounds.NANOPB_MAX_COUNT["visio_schema.v1.control.PluginSettings.entries"] == 8

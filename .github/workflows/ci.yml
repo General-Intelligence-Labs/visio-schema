@@ -69,9 +69,7 @@ jobs:
       # regen has to be checked, not assumed. The bug this package shipped with
       # (a missing relative-import extension) lived in exactly this tree.
       - name: Committed bindings still match the protos
-        run: |
-          make gen-ts
-          git diff --exit-code ts/src/gen
+        run: make ts-drift
 
       - run: make ts-check
       - run: make ts-test

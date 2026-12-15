@@ -96,6 +96,9 @@ the need and preserve compatibility. Keep client workflow details in the client.
 
 - Generated bindings are **source-only at HEAD** (gitignored) and vendored at release tags. After
   changing `proto/`, run `make gen` before importing/testing.
+- The one exception is the npm package's `ts/src/gen`, which is **committed**. After changing
+  `proto/` or `proto/nanopb.options`, run `make gen-ts` (needs Node) and commit what it writes;
+  `make ts-drift` is the check CI runs.
 - Build/install: see [docs/install.md](docs/install.md). Quick: `git submodule update --init` →
   `npm install -g @bufbuild/buf` → `make gen` → `pip install -e "python[dev]"`.
 
@@ -103,6 +106,7 @@ Common commands:
 
 ```bash
 make gen                                   # regenerate Python + C++ (nanopb) bindings
+make ts-drift                              # gen-ts, then check the committed TS bindings (Node)
 make pytest                                # Python suite
 cd python && python -m pytest tests -q     # same, directly
 make tools-test                            # the standalone tools/ scripts' own tests
