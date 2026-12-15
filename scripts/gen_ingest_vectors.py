@@ -29,6 +29,7 @@ REGENERATION writes from the Python reference, so it proves cross-language
 agreement, not correctness; python/tests/test_ingest.py checks the reference
 against the spec's own construction with independent stdlib code.
 """
+
 import sys
 from pathlib import Path
 
@@ -69,21 +70,31 @@ MANIFEST = (
     signing.ManifestEntry("ego_0001.mcap", 201326592, "a81d77c4f3e2d1c0b9a8978675645342"),
     signing.ManifestEntry("ego_0000.mcap", 268435456, "5f0c2b1e9d8c7b6a5f4e3d2c1b0a9f8e"),
 )
+NVME_MANIFEST = (
+    signing.ManifestEntry(
+        "ego_0000.mcap",
+        9,
+        "25f9e794323b453885f5181f1b624d0b",
+        "rosUhgp5mIg=",
+    ),
+)
 QUERY = {"since": "2026", "limit": "10"}
 
 
 def _request(path: str, query: str, body: bytes) -> list[tuple[str, bytes]]:
-    req = dict(date=REQUEST_DATE, key_id=KEY_ID, method="POST", path=path,
-               query=query)
+    req = dict(date=REQUEST_DATE, key_id=KEY_ID, method="POST", path=path, query=query)
     body_sha = signing.body_sha256_hex(body)
     sig = signing.request_signature(SECRET, body=body, **req)
     t = str.encode
     return [
-        ("date", t(REQUEST_DATE)), ("key_id", t(KEY_ID)), ("method", b"POST"),
-        ("path", t(path)), ("query", t(query)), ("body", body),
+        ("date", t(REQUEST_DATE)),
+        ("key_id", t(KEY_ID)),
+        ("method", b"POST"),
+        ("path", t(path)),
+        ("query", t(query)),
+        ("body", body),
         ("body_sha256", t(body_sha)),
-        ("string_to_sign", t(signing.request_string_to_sign(
-            body_sha256=body_sha, **req))),
+        ("string_to_sign", t(signing.request_string_to_sign(body_sha256=body_sha, **req))),
         ("signature", t(sig)),
         ("authorization", t(signing.authorization_header(KEY_ID, sig))),
     ]
@@ -102,27 +113,66 @@ def vectors() -> list[tuple[str, bytes]]:
         ("initiate.device_id", t(DEVICE_ID)),
         ("initiate.request_date", t(REQUEST_DATE)),
         ("initiate.body", INITIATE_REPLY),
-        ("initiate.signature", t(signing.initiate_reply_signature(
-            SECRET, device_id=DEVICE_ID, request_date=REQUEST_DATE,
-            reply_body=INITIATE_REPLY))),
+        (
+            "initiate.signature",
+            t(
+                signing.initiate_reply_signature(
+                    SECRET,
+                    device_id=DEVICE_ID,
+                    request_date=REQUEST_DATE,
+                    reply_body=INITIATE_REPLY,
+                )
+            ),
+        ),
         ("digest.parts", t(signing.manifest_lines(MANIFEST))),
         ("digest.value", t(digest)),
+        ("nvme_digest.parts", t(signing.manifest_lines(NVME_MANIFEST))),
+        ("nvme_digest.value", t(signing.content_digest(NVME_MANIFEST))),
+        (
+            "nvme_receipt.value",
+            t(
+                signing.session_receipt(
+                    SECRET,
+                    device_id=DEVICE_ID,
+                    upload_id=UPLOAD_ID,
+                    session_key=SESSION_KEY,
+                    content_digest=signing.content_digest(NVME_MANIFEST),
+                )
+            ),
+        ),
         ("receipt.upload_id", t(UPLOAD_ID)),
         ("receipt.session_key", t(SESSION_KEY)),
-        ("receipt.value", t(signing.session_receipt(
-            SECRET, device_id=DEVICE_ID, upload_id=UPLOAD_ID,
-            session_key=SESSION_KEY, content_digest=digest))),
+        (
+            "receipt.value",
+            t(
+                signing.session_receipt(
+                    SECRET,
+                    device_id=DEVICE_ID,
+                    upload_id=UPLOAD_ID,
+                    session_key=SESSION_KEY,
+                    content_digest=digest,
+                )
+            ),
+        ),
         ("seal.nonce", SEAL_NONCE),
         ("seal.upload_id", t(UPLOAD_ID)),
         ("seal.plaintext", CREDENTIALS),
         ("seal.key", seal.credential_key(SECRET)),
-        ("seal.sealed", t(seal._seal_with_nonce(
-            SECRET, device_id=DEVICE_ID, upload_id=UPLOAD_ID,
-            plaintext=CREDENTIALS, nonce=SEAL_NONCE))),
+        (
+            "seal.sealed",
+            t(
+                seal._seal_with_nonce(
+                    SECRET,
+                    device_id=DEVICE_ID,
+                    upload_id=UPLOAD_ID,
+                    plaintext=CREDENTIALS,
+                    nonce=SEAL_NONCE,
+                )
+            ),
+        ),
         ("legacy.device_id", t(DEVICE_ID)),
         ("legacy.session_name", t(SESSION_NAME)),
-        ("legacy.session_key", t(signing.legacy_session_key(
-            DEVICE_ID, SESSION_NAME))),
+        ("legacy.session_key", t(signing.legacy_session_key(DEVICE_ID, SESSION_NAME))),
     ]
 
 
