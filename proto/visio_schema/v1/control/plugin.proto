@@ -1,0 +1,156 @@
+// visio_schema/v1/control/plugin.proto
+//
+// Installing and managing a device's plugin on the Command stream, and the
+// plugin's state. The protocol is docs/protocol/plugins.md; what a plugin is
+// and can do is docs/plugin/.
+
+syntax = "proto3";
+
+package visio_schema.v1.control;
+
+import "visio_schema/v1/plugin/manifest.proto";
+
+// A device holds at most one plugin and accepts one transfer at a time.
+//
+// Install: BEGIN, then WRITEs covering the package in order, then COMMIT.
+// COMMIT verifies the digest, validates the package against PluginLimits and
+// replaces any installed plugin. A package with the same manifest id keeps the
+// plugin's /data and settings; a different id starts without either. A
+// package that fails to start stays installed, in STATUS_FAILED.
+//
+// BEGIN, WRITE, COMMIT, REMOVE and ENABLE are refused while recording, with
+// error_code "busy_recording"; a transfer's staged bytes are kept, so the
+// caller continues at PluginState.staged_bytes once the device is idle.
+// DISABLE, CANCEL, CONFIGURE and DESCRIBE are accepted at any time.
+//
+// Other error codes: "unsupported" (no plugin support), "no_transfer",
+// "bad_offset", "digest_mismatch", "invalid_package", "abi_unsupported",
+// "exceeds_limits", "no_plugin", "unknown_setting".
+//
+// BEGIN, WRITE and CANCEL answer with an acknowledgement only. COMMIT, REMOVE,
+// ENABLE, DISABLE and CONFIGURE return a fresh DeviceState; DESCRIBE returns
+// CommandResult.plugin_description.
+message PluginCommand {
+  enum Action {
+    ACTION_UNSPECIFIED = 0;
+    ACTION_BEGIN = 1;
+    ACTION_WRITE = 2;
+    ACTION_COMMIT = 3;
+    ACTION_CANCEL = 4;     // discard the staged transfer
+    ACTION_REMOVE = 5;     // stop the plugin; delete it, its /data and settings
+    ACTION_ENABLE = 6;     // kept across reboots
+    ACTION_DISABLE = 7;
+    ACTION_CONFIGURE = 8;
+    ACTION_DESCRIBE = 9;
+  }
+  Action action = 1;
+
+  // BEGIN: the package's size, at most PluginLimits.max_package_bytes, and
+  // its SHA-256 (32 bytes), checked at COMMIT. A BEGIN discards any earlier
+  // staged transfer.
+  uint32 total_bytes = 2;
+  bytes sha256 = 3;
+
+  // WRITE: package bytes at `offset`, which equals the bytes accepted so far.
+  uint32 offset = 4;
+
+  oneof payload {
+    // WRITE: at most PluginState.max_chunk_bytes, and never more than 4096.
+    bytes data = 5;
+    // CONFIGURE: values for settings the manifest declares. Listed keys take
+    // the value given, all at once; the others keep theirs. The plugin gets
+    // EVENT_CONFIG_CHANGED.
+    PluginSettings settings = 6;
+  }
+}
+
+// Settings for CONFIGURE: at most 8 per command, a key of at most 32 bytes
+// and a value of at most 512. All of a plugin's keys and values together are
+// at most PluginLimits.max_config_bytes.
+message PluginSettings {
+  message Entry {
+    string key = 1;
+    string value = 2;
+  }
+  repeated Entry entries = 1;
+}
+
+// What this device allows a plugin, so a client can check a package before
+// sending it.
+message PluginLimits {
+  repeated uint32 abi_versions = 1; // ABI versions this device runs
+  repeated string features = 2;     // features it understands
+  uint32 max_package_bytes = 3;
+  uint32 max_memory_kb = 4;         // PluginManifest.Resources ceilings
+  uint32 max_storage_kb = 5;
+  // CPU the plugin may use: this percentage of one core, averaged over each
+  // window. Past it, the plugin is paused until the window ends.
+  uint32 cpu_budget_percent = 6;
+  uint32 cpu_window_ms = 7;
+  uint32 max_http_in_flight = 8;
+  uint32 max_config_bytes = 9;
+  uint32 max_output_topics = 10;
+  // All of a package's sounds together. A device without a speaker still
+  // takes them; play_sound() returns ERROR_UNSUPPORTED there.
+  uint32 max_sound_bytes = 11;
+}
+
+// Since the package was installed or the device booted, whichever is later.
+message PluginCounters {
+  uint64 cpu_ms = 1;
+  uint32 peak_memory_kb = 2;       // the plugin runtime process's peak RSS
+  uint32 storage_used_kb = 3;      // in /data, now
+  uint64 messages_published = 4;
+  uint64 http_bytes_sent = 5;
+  uint64 http_bytes_received = 6;
+  uint64 events_dropped = 7;       // events the plugin's queue had no room for
+  uint32 traps = 8;                // calls ended by a fault or the instruction limit
+  uint32 cpu_pauses = 9;           // windows cut short by the CPU budget
+}
+
+// Part of DeviceState. Absence means the device has no plugin support.
+message PluginState {
+  enum Status {
+    STATUS_UNSPECIFIED = 0;  // never sent
+    STATUS_NONE = 1;         // no plugin installed
+    STATUS_DISABLED = 2;
+    STATUS_STARTING = 3;
+    STATUS_RUNNING = 4;
+    STATUS_BACKOFF = 5;      // stopped unexpectedly; restarts after a delay
+    STATUS_FAILED = 6;       // will not run again as it is; see last_error
+    // Installed, but this firmware cannot run it, e.g. after an update that
+    // dropped its ABI version.
+    STATUS_INCOMPATIBLE = 7;
+  }
+  Status status = 1;
+
+  // The installed plugin, from its manifest. Empty under STATUS_NONE.
+  string id = 2;
+  string name = 3;
+  string version = 4;
+  uint32 abi_version = 5;
+
+  string last_error = 6; // why it last stopped or was refused; empty if none
+  uint32 restarts = 7;   // as PluginCounters counts
+
+  // The largest WRITE the link this answer travels on accepts; at most 4096.
+  uint32 max_chunk_bytes = 8;
+  // Bytes accepted by the transfer in progress; 0 when there is none.
+  uint32 staged_bytes = 9;
+
+  PluginLimits limits = 10;
+  PluginCounters counters = 11;
+}
+
+// A setting's value as it stands.
+message PluginSettingValue {
+  string key = 1;
+  string value = 2;       // empty for a secret
+  bool secret_set = 3;    // a secret has a value
+}
+
+// DESCRIBE's answer: the installed plugin's manifest and its settings.
+message PluginDescription {
+  visio_schema.v1.plugin.PluginManifest manifest = 1;
+  repeated PluginSettingValue settings = 2; // one per manifest setting
+}

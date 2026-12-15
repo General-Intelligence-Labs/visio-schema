@@ -19,6 +19,7 @@ import "visio_schema/v1/calibration/camera_tuning.proto";
 import "visio_schema/v1/calibration/fiducial.proto";
 import "visio_schema/v1/control/required_devices.proto";
 import "visio_schema/v1/control/notice_pack.proto";
+import "visio_schema/v1/control/plugin.proto";
 
 message Command {
   // Intended recipient, by device name. A receiving peer MUST ignore
@@ -82,6 +83,7 @@ message Command {
     SetMaxRecordingDuration set_max_recording_duration = 52;
     SetRequiredDevices set_required_devices = 56;
     NoticePackCommand notice_pack = 57;
+    PluginCommand plugin = 58;
   }
 }
 

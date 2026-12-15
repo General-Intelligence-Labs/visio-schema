@@ -450,3 +450,47 @@ visio_schema.v1.sensor.CaptureState.Member.side              max_size:8
 visio_schema.v1.sensor.CaptureState.Member.unit              max_size:32
 visio_schema.v1.sensor.CaptureState.Member.name              max_size:64
 visio_schema.v1.sensor.CaptureState.Member.detail            max_size:64
+
+# ---- Plugins (control/plugin.proto, plugin/*.proto) --------------------------
+# PluginCommand rides the inbound Command decode path: malloc-free and decoded
+# on the stack, where SetCalibration already makes a Command 5192 bytes. A WRITE
+# chunk and a CONFIGURE's settings share a oneof and each stays under that, so
+# plugins add nothing to every Command decode. 4096-byte chunks put a 2 MiB
+# package at 512 WRITEs.
+visio_schema.v1.control.PluginCommand.sha256              max_size:32
+visio_schema.v1.control.PluginCommand.data                max_size:4096
+visio_schema.v1.control.PluginSettings.entries            max_count:8
+visio_schema.v1.control.PluginSettings.Entry.key          max_size:33
+visio_schema.v1.control.PluginSettings.Entry.value        max_size:513
+# The device only ENCODES the state and DESCRIBE's answer: FT_POINTER borrows
+# what it sends, and costs an absent plugin one pointer in every ack.
+visio_schema.v1.control.DeviceState.plugin                type:FT_POINTER
+visio_schema.v1.control.CommandResult.plugin_description  type:FT_POINTER
+visio_schema.v1.control.PluginState.id                    type:FT_POINTER
+visio_schema.v1.control.PluginState.name                  type:FT_POINTER
+visio_schema.v1.control.PluginState.version               type:FT_POINTER
+visio_schema.v1.control.PluginState.last_error            type:FT_POINTER
+visio_schema.v1.control.PluginLimits.abi_versions         type:FT_POINTER
+visio_schema.v1.control.PluginLimits.features             type:FT_POINTER
+visio_schema.v1.control.PluginSettingValue.key            type:FT_POINTER
+visio_schema.v1.control.PluginSettingValue.value          type:FT_POINTER
+visio_schema.v1.control.PluginDescription.settings        type:FT_POINTER
+# The manifest is small and held whole once decoded: FT_POINTER throughout. A
+# package's module, descriptors and signature stay callbacks, streamed rather
+# than held.
+visio_schema.v1.plugin.PluginManifest.id                  type:FT_POINTER
+visio_schema.v1.plugin.PluginManifest.name                type:FT_POINTER
+visio_schema.v1.plugin.PluginManifest.version             type:FT_POINTER
+visio_schema.v1.plugin.PluginManifest.author              type:FT_POINTER
+visio_schema.v1.plugin.PluginManifest.description         type:FT_POINTER
+visio_schema.v1.plugin.PluginManifest.subscribe           type:FT_POINTER
+visio_schema.v1.plugin.PluginManifest.Subscription.topic  type:FT_POINTER
+visio_schema.v1.plugin.PluginManifest.outputs             type:FT_POINTER
+visio_schema.v1.plugin.PluginManifest.Output.topic        type:FT_POINTER
+visio_schema.v1.plugin.PluginManifest.Output.schema_name  type:FT_POINTER
+visio_schema.v1.plugin.PluginManifest.settings            type:FT_POINTER
+visio_schema.v1.plugin.PluginManifest.Setting.key         type:FT_POINTER
+visio_schema.v1.plugin.PluginManifest.Setting.label       type:FT_POINTER
+visio_schema.v1.plugin.PluginManifest.Setting.default_value type:FT_POINTER
+visio_schema.v1.plugin.PluginManifest.Setting.description type:FT_POINTER
+visio_schema.v1.plugin.PluginManifest.required_features   type:FT_POINTER

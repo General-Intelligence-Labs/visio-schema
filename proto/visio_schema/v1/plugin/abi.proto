@@ -1,0 +1,165 @@
+// visio_schema/v1/plugin/abi.proto
+//
+// The plugin ABI's numeric constants and its structured arguments
+// (docs/plugin/abi.md). The function signatures live in that document and in
+// sdk/include/visio_plugin.h; anything with more than a few fields crosses the
+// boundary as one of these messages, so it can grow compatibly. Every SDK
+// generates its constants from here.
+
+syntax = "proto3";
+
+package visio_schema.v1.plugin;
+
+// The `kind` argument of the module's visio_event export. The event's payload,
+// if any, is read with event_read() during that call. A plugin ignores a kind
+// it does not know: new kinds are added, never changed.
+enum EventKind {
+  EVENT_UNSPECIFIED = 0;
+  // A topic matching a subscription is known. handle: the topic's handle;
+  // payload: TopicInfo. Sent before the topic's first EVENT_MESSAGE.
+  EVENT_TOPIC = 1;
+  // handle: the topic's handle; payload: the message; value: capture time in ns
+  // on the device's clock (the publisher's Header timestamp).
+  EVENT_MESSAGE = 2;
+  // The answer to command(). handle: its request id; payload: a
+  // visio_schema.v1.control.CommandResult.
+  EVENT_COMMAND_RESULT = 3;
+  // handle: the request id; payload: HttpResponseHead.
+  EVENT_HTTP_HEAD = 4;
+  // handle: the request id; payload: the next bytes of the response body.
+  EVENT_HTTP_BODY = 5;
+  // The request is finished, either way. handle: the request id; payload:
+  // HttpDone. The last event for that id.
+  EVENT_HTTP_DONE = 6;
+  // handle: the timer id.
+  EVENT_TIMER = 7;
+  // The settings under /config changed.
+  EVENT_CONFIG_CHANGED = 8;
+  // The runtime is stopping the plugin. value: milliseconds left to save
+  // state; after that the process ends.
+  EVENT_SHUTDOWN = 9;
+  // The answer to digest(). handle: its request id; payload: DigestDone.
+  EVENT_DIGEST_DONE = 10;
+}
+
+// What an import returns when it fails, and HttpDone.error. Negative, so an
+// import can return a handle, an id or a byte count when it succeeds.
+enum ErrorCode {
+  ERROR_NONE = 0;
+  ERROR_PERMISSION = -1;  // the manifest does not allow it
+  ERROR_LIMIT = -2;       // a limit is reached: retry later or ask for less
+  ERROR_INVALID = -3;     // a malformed argument or an unknown handle
+  ERROR_OFFLINE = -4;     // no network
+  ERROR_BUSY = -5;        // the device refuses it for now, e.g. while recording
+  ERROR_UNSUPPORTED = -6; // this device lacks a required feature or a speaker
+  ERROR_TIMEOUT = -7;     // the request's timeout passed
+  ERROR_NETWORK = -8;     // connection, TLS or protocol failure; see the message
+  ERROR_IO = -9;          // a file could not be read; see the message
+}
+
+// The payload of EVENT_TOPIC.
+message TopicInfo {
+  string topic = 1;        // fully qualified, e.g. "/head/imu/0/quat"
+  string schema_name = 2;  // the payload's message type
+}
+
+message HttpHeader {
+  string name = 1;
+  string value = 2;
+}
+
+// Bytes of a file the plugin has open: a WASI file descriptor, e.g. a
+// recording under /recordings or a file in /data. The runtime reads them
+// itself; they never pass through the plugin's memory.
+message FileRange {
+  uint32 fd = 1;
+  uint64 offset = 2;
+  uint64 length = 3;
+}
+
+// One piece of a byte sequence the runtime assembles: an HTTP body, or the
+// input of a digest.
+message BodySegment {
+  oneof source {
+    bytes data = 1;
+    FileRange file = 2;
+  }
+}
+
+// Digests the runtime computes natively, at native speed.
+enum DigestAlgorithm {
+  DIGEST_UNSPECIFIED = 0;
+  DIGEST_SHA256 = 1;
+  DIGEST_MD5 = 2;
+  DIGEST_CRC32 = 3;      // as S3's x-amz-checksum-crc32
+  DIGEST_CRC32C = 4;     // as S3's x-amz-checksum-crc32c and GCS's crc32c
+  DIGEST_CRC64_ECMA = 5; // as Aliyun OSS's x-oss-hash-crc64ecma
+}
+
+message Digest {
+  DigestAlgorithm algorithm = 1;
+  // Big-endian bytes: 32 for SHA-256, 16 for MD5, 4 for a CRC32, 8 for a
+  // CRC64.
+  bytes value = 2;
+}
+
+// The argument of digest(): digests of a byte sequence, e.g. the SHA-256 a
+// store wants signed before the body is sent.
+message DigestRequest {
+  repeated DigestAlgorithm algorithms = 1;
+  repeated BodySegment input = 2;
+}
+
+// The payload of EVENT_DIGEST_DONE.
+message DigestDone {
+  ErrorCode error = 1;       // ERROR_NONE when every byte was read; ERROR_BUSY
+                             // when a file was revoked, ERROR_IO on a read error
+  string error_message = 2;
+  repeated Digest digests = 3; // one per requested algorithm, in order
+}
+
+// The argument of http_request().
+message HttpRequest {
+  string method = 1; // "GET", "PUT", "POST", ...
+  string url = 2;    // http:// or https:// only
+
+  // Content-Length is the body's total, which the runtime sets.
+  repeated HttpHeader headers = 3;
+
+  // The request body: the segments, in order.
+  repeated BodySegment body = 4;
+
+  // The whole request, from connect to the last response byte. 0 = the
+  // runtime's default.
+  uint32 timeout_ms = 5;
+
+  // Follow redirects, to http:// and https:// only, resending the body.
+  bool follow_redirects = 6;
+
+  // Features this request needs. A runtime that does not know one fails
+  // the request with ERROR_UNSUPPORTED instead of ignoring it.
+  repeated string required_features = 7;
+
+  // Digests of the body as sent, computed in the same pass and returned in
+  // HttpDone, so an upload is checked against the store's own checksum
+  // without reading the file twice.
+  repeated DigestAlgorithm body_digests = 8;
+}
+
+// The payload of EVENT_HTTP_HEAD.
+message HttpResponseHead {
+  uint32 status = 1;
+  repeated HttpHeader headers = 2;
+}
+
+// The payload of EVENT_HTTP_DONE.
+message HttpDone {
+  ErrorCode error = 1;      // ERROR_NONE when the response arrived whole
+  string error_message = 2; // e.g. "tls: certificate verify failed"
+  uint32 status = 3;        // as in HttpResponseHead; 0 when none arrived
+  uint64 bytes_sent = 4;    // request body bytes sent
+  uint64 bytes_received = 5; // response body bytes received
+  // HttpRequest.body_digests over the body as sent, in order. Absent unless
+  // the whole body was sent.
+  repeated Digest body_digests = 6;
+}

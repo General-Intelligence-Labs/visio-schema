@@ -32,6 +32,11 @@ struct DropNotice {
   // A concurrent producer can advance Dropped after the original I/O read.
   // Preserve that original state-machine read; an unavailable slot is unknown.
   std::optional<OutboxDrop> drop;
+  // Borrowed only during this synchronous I/O-thread observer call. Never
+  // close, duplicate, configure, retain or pass it to another thread. The
+  // observer must not re-enter the endpoint lifecycle (including Stop).
+  // Cleanup notices never lend an fd, even before the old fd is closed.
+  int borrowed_fd_at_read = -1;
 };
 
 }  // namespace visio_schema::transport

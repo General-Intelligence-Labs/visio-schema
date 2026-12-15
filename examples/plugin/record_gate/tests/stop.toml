@@ -1,0 +1,19 @@
+# Scenario: the stop button always stops, worn or not. Here there is no IMU
+# input at all, so the device would not count as worn; the stop goes out
+# anyway.
+#
+# worn.toml explains the scenario format; docs/plugin/debugging.md lists
+# every key.
+
+description = "the stop id stops, worn or not"
+
+# The switch opens (or a stop button is pressed).
+[[input.button]]
+at_ms = 500
+id = "recording_stop"
+
+# stop_recording, and no sound. The emulated device answers it ok; main.c
+# would ignore its answer either way.
+[expect]
+commands = ["stop_recording"]
+sounds = []

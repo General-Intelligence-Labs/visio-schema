@@ -1,0 +1,70 @@
+# Scenario: a recording starts while a file is being sent. The plugin
+# cancels the PUT in flight and waits; once the device is idle again it
+# sends that file again, then the rest.
+#
+# receiver.toml explains the scenario format and the fixture card;
+# docs/plugin/debugging.md lists every key.
+
+description = "a recording cancels the PUT in flight; it is sent again once idle"
+
+duration_ms = 10000
+
+[settings]
+endpoint = "http://192.168.1.10:8000"
+
+[input]
+recordings = "fixtures/recordings"
+
+# The device's CaptureState: recording from 1 s, idle again from 2 s.
+# Each [[input.message]] is one message at `at_ms` on the simulated capture
+# clock; `value` is the message as protobuf JSON, an enum by its name.
+# /head/capture_state matches the manifest's "*/capture_state".
+
+[[input.message]]
+at_ms = 1000
+topic = "/head/capture_state"
+schema = "visio_schema.v1.sensor.CaptureState"
+value = { state = "STATE_RECORDING" }
+
+[[input.message]]
+at_ms = 2000
+topic = "/head/capture_state"
+schema = "visio_schema.v1.sensor.CaptureState"
+value = { state = "STATE_IDLE" }
+
+# The first file's PUT answers only after `latency_ms` = 3 s, so it is still
+# in flight when the recording starts at 1 s, and is cancelled. This stub
+# has no `times`, so it answers every PUT of that file, the resend at 2 s
+# included (which then also takes 3 s, well within the 10 s run); the next
+# stub is a spare that is never reached.
+[[http]]
+method = "PUT"
+url = "http://192.168.1.10:8000/session_00001/part_0000.mcap"
+status = 200
+headers = { ETag = '"d72d100e228b29cf999aed5ba0cf9fe1"' }
+latency_ms = 3000
+
+[[http]]
+method = "PUT"
+url = "http://192.168.1.10:8000/session_00001/part_0000.mcap"
+status = 200
+headers = { ETag = '"d72d100e228b29cf999aed5ba0cf9fe1"' }
+
+[[http]]
+method = "PUT"
+url = "http://192.168.1.10:8000/session_00001/session.json"
+status = 200
+headers = { ETag = '"8d9a00789aa644d2a408f0f919d2cf38"' }
+
+[[http]]
+method = "PUT"
+url = "http://192.168.1.10:8000/session_00002/part_0000.mcap"
+status = 200
+headers = { ETag = '"c93742ba20c6112da341686faef30c78"' }
+
+# The first file twice (cancelled, then sent), then the others. A cancelled
+# request still counts as made. The log line is "recording: paused, 1
+# part(s) to send again".
+[expect]
+http = ["PUT http://192.168.1.10:8000/session_00001/part_0000.mcap", "PUT http://192.168.1.10:8000/session_00001/part_0000.mcap", "PUT http://192.168.1.10:8000/session_00001/session.json", "PUT http://192.168.1.10:8000/session_00002/part_0000.mcap"]
+logs = ["paused, 1 part(s)"]

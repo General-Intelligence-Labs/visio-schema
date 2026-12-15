@@ -168,19 +168,33 @@ std::uint32_t ChannelRegistry::Declare(const std::string& topic,
       throw DuplicateTopicError("topic '" + topic + "' belongs to a learned source");
     return it->second;
   }
-  std::uint32_t cid = Alloc();
-  Channel ch;
-  ch.id = cid;
-  ch.topic = topic;
-  ch.encoding = encoding;
-  ch.schema_name = schema_name;
-  ch.schema = schema;
-  ch.schema_encoding = schema_encoding;
-  by_id_[cid] = std::move(ch);
-  topic_to_id_[topic] = cid;
-  own_ids_.insert(cid);
-  self_info_cache_.reset();
+  Channel c;
+  c.id = Alloc();
+  c.topic = topic;
+  c.encoding = encoding;
+  c.schema_name = schema_name;
+  c.schema = schema;
+  c.schema_encoding = schema_encoding;
+  const std::uint32_t cid = c.id;
+  AddOwn(std::move(c));
   return cid;
+}
+
+bool ChannelRegistry::DeclareAt(const Channel& c) {
+  if (c.id < kFirstDynamic || c.id >= next_id_ || by_id_.count(c.id) != 0 ||
+      topic_to_id_.count(c.topic) != 0) {
+    return false;
+  }
+  AddOwn(c);
+  return true;
+}
+
+void ChannelRegistry::AddOwn(Channel c) {
+  const std::uint32_t id = c.id;
+  topic_to_id_[c.topic] = id;
+  by_id_[id] = std::move(c);
+  own_ids_.insert(id);
+  self_info_cache_.reset();
 }
 
 std::optional<std::uint32_t> ChannelRegistry::LocalIdFor(

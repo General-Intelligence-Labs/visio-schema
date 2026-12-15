@@ -1,0 +1,46 @@
+# Scenario: the button ids are settings. With start_id set to "trigger", the
+# default "recording_start" no longer starts anything and "trigger" does.
+#
+# worn.toml explains the scenario format; docs/plugin/debugging.md lists
+# every key.
+
+description = "the ids are settings"
+
+# Values for /config, over the manifest's defaults, as if a user had changed
+# them in the phone app before the plugin started. Always strings, like the
+# manifest's defaults.
+[settings]
+start_id = "trigger"
+
+# Two samples 50 ms apart, turned about 0.1 rad from each other: about
+# 2 rad/s, so the device counts as worn from 1050 ms. ({ w = 1.0 } is no
+# turn at all.)
+
+[[input.message]]
+at_ms = 1000
+topic = "/head/imu/0/quat"
+schema = "visio_schema.v1.ros.geometry_msgs.Quaternion"
+value = { w = 1.0 }
+
+[[input.message]]
+at_ms = 1050
+topic = "/head/imu/0/quat"
+schema = "visio_schema.v1.ros.geometry_msgs.Quaternion"
+value = { z = 0.05, w = 1.0 }
+
+# The old start id: now neither the start nor the stop id, so it is ignored.
+[[input.button]]
+at_ms = 1500
+id = "recording_start"
+
+# The new start id: worn, so it starts.
+[[input.button]]
+at_ms = 1600
+id = "trigger"
+
+# Exactly one start_recording, from "trigger". "trigger starts" is part of
+# the line main.c logs at start ("record_gate: trigger starts,
+# recording_stop stops"), proving /config held the setting.
+[expect]
+commands = ["start_recording"]
+logs = ["trigger starts"]

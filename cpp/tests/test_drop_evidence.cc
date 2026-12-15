@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <sys/socket.h>
+
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
@@ -172,6 +174,7 @@ TEST(DropEvidence, FixedDeathReportsBeforeClosed) {
   EXPECT_EQ(notice.link_id, 37u);
   EXPECT_EQ(notice.open_at_read, 1u);
   EXPECT_TRUE(notice.cleanup);
+  EXPECT_EQ(notice.borrowed_fd_at_read, -1);
   ASSERT_TRUE(notice.drop);
   EXPECT_EQ(notice.drop->first_drop, 1u);
   EXPECT_NE(notices.thread, std::this_thread::get_id());
@@ -199,11 +202,20 @@ TEST(DropEvidence, RecoveryReportsANewEpisode) {
       cv.notify_all();
     }
   } release{mu, cv, resume};  // releases before endpoint's destructor joins
-  endpoint.SetDropObserver(41, [&](const auto& notice) {
+  endpoint.SetDropObserver(41, [&](const auto &notice) {
+    int type = 0;
+    socklen_t size = sizeof(type);
+    EXPECT_EQ(notice.borrowed_fd_at_read, fds.first);
+    EXPECT_EQ(::getsockopt(notice.borrowed_fd_at_read, SOL_SOCKET, SO_TYPE,
+                           &type, &size),
+              0);
+    EXPECT_EQ(type, SOCK_STREAM);
     std::unique_lock<std::mutex> lock(mu);
     seen.push_back(notice);
+    seen.back().borrowed_fd_at_read = -1; // retain facts, never the borrowed fd
     cv.notify_all();
-    if (seen.size() == 1) cv.wait(lock, [&] { return resume; });
+    if (seen.size() == 1)
+      cv.wait(lock, [&] { return resume; });
   });
   visio_schema::wire::Message frame;
   frame.stream_id = 16;

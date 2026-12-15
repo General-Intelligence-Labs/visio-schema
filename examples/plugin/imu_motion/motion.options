@@ -1,0 +1,9 @@
+# nanopb options for motion.proto, applied when the build generates
+# motion.pb.h (a file named like the .proto, beside it).
+#
+# By default nanopb decodes and encodes a string field through a callback,
+# because it cannot know how long the string may be. max_size gives it a
+# bound instead, so MotionEvent.source becomes a plain `char source[32]` in
+# the C struct, which main.c fills with strncpy. 32 matches NAME_CAP in
+# main.c: 31 characters and the terminating zero.
+com.gilabs.example.imu_motion.MotionEvent.source max_size:32
