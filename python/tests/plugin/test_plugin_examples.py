@@ -17,11 +17,9 @@ from visio_schema import read_mcap
 from visio_schema.plugin import cli, wasm
 from visio_schema.plugin.build import compile_plugin, custom_descriptors
 from visio_schema.plugin.manifest import load_project
-from visio_schema.plugin.profiles import load_profiles
 from visio_schema.plugin.runner import HttpStub, Runner
 
 EXAMPLES = Path(__file__).resolve().parents[3] / "examples" / "plugin"
-EGO = load_profiles(["rv1106-ego"])[0]
 
 
 @pytest.fixture
@@ -44,7 +42,7 @@ def _compiled(root: Path, wasi_sdk):
     return project, compile_plugin(project, wasi_sdk).read_bytes()
 
 
-def test_motion_events_decode_from_the_package_descriptors(example, wasi_sdk) -> None:
+def test_motion_events_decode_from_the_package_descriptors(example, wasi_sdk, ego) -> None:
     project, module = _compiled(example("imu_motion"), wasi_sdk)
     fds = FileDescriptorSet.FromString(custom_descriptors(project))
     pool = descriptor_pool.DescriptorPool()
@@ -54,7 +52,7 @@ def test_motion_events_decode_from_the_package_descriptors(example, wasi_sdk) ->
         pool.FindMessageTypeByName("com.gilabs.example.imu_motion.MotionEvent"))
 
     fixture = project.root / "tests" / "fixtures" / "turn.mcap"
-    with Runner(module, project.manifest, EGO) as r:
+    with Runner(module, project.manifest, ego) as r:
         assert r.start(), r.host.last_error
         first = None
         for msg, ch in read_mcap(str(fixture)):
@@ -76,8 +74,8 @@ _S3 = {"endpoint": "https://s3.us-east-1.amazonaws.com", "bucket": "rigs",
        "secret_key": "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY", "prefix": "fleet/"}
 
 
-def _uploader(root: Path, module, project, settings, **kw) -> Runner:
-    return Runner(module, project.manifest, EGO, settings=settings,
+def _uploader(root: Path, module, project, profile, settings, **kw) -> Runner:
+    return Runner(module, project.manifest, profile, settings=settings,
                   recordings=root / "tests" / "fixtures" / "recordings", **kw)
 
 
@@ -98,10 +96,10 @@ def _expected_sigv4(method: str, url: str, headers: dict, secret: str, region: s
     return hmac.new(key, to_sign.encode(), hashlib.sha256).hexdigest()
 
 
-def test_uploader_sigv4_is_aws_sigv4(example, wasi_sdk) -> None:
+def test_uploader_sigv4_is_aws_sigv4(example, wasi_sdk, ego) -> None:
     root = example("recording_uploader")
     project, module = _compiled(root, wasi_sdk)
-    with _uploader(root, module, project, _S3, http=[HttpStub(status=200)]) as r:
+    with _uploader(root, module, project, ego, _S3, http=[HttpStub(status=200)]) as r:
         assert r.start(), r.host.last_error
         r.run_until(r.clock_ns + 10**9)
         calls = r.http_calls
@@ -115,11 +113,11 @@ def test_uploader_sigv4_is_aws_sigv4(example, wasi_sdk) -> None:
         assert auth.endswith(f"Signature={want}")
 
 
-def test_uploader_signs_the_payload_when_the_store_asks(example, wasi_sdk) -> None:
+def test_uploader_signs_the_payload_when_the_store_asks(example, wasi_sdk, ego) -> None:
     root = example("recording_uploader")
     project, module = _compiled(root, wasi_sdk)
     refuse = HttpStub(status=403, body=b"<Code>XAmzContentSHA256Mismatch</Code>", times=1)
-    with _uploader(root, module, project, _S3, http=[refuse, HttpStub(status=200)]) as r:
+    with _uploader(root, module, project, ego, _S3, http=[refuse, HttpStub(status=200)]) as r:
         assert r.start(), r.host.last_error
         r.run_until(r.clock_ns + 10**9)
         calls = r.http_calls
@@ -133,12 +131,12 @@ def test_uploader_signs_the_payload_when_the_store_asks(example, wasi_sdk) -> No
 
 
 def test_uploader_sends_whole_files_and_resumes_from_its_ledger(example, wasi_sdk,
-                                                                tmp_path) -> None:
+                                                                tmp_path, ego) -> None:
     root = example("recording_uploader")
     project, module = _compiled(root, wasi_sdk)
     settings = {"endpoint": "http://192.168.1.10:8000"}
     workdir = tmp_path / "device"
-    with _uploader(root, module, project, settings, http=[HttpStub(status=200)],
+    with _uploader(root, module, project, ego, settings, http=[HttpStub(status=200)],
                    workdir=workdir) as r:
         assert r.start(), r.host.last_error
         r.run_until(r.clock_ns + 10**9)
@@ -150,7 +148,7 @@ def test_uploader_sends_whole_files_and_resumes_from_its_ledger(example, wasi_sd
     ledger = (workdir / "data" / "ledger").read_text().splitlines()
     assert sorted(line.split()[0] for line in ledger) == sorted(sent)
 
-    with _uploader(root, module, project, settings, http=[HttpStub(status=200)],
+    with _uploader(root, module, project, ego, settings, http=[HttpStub(status=200)],
                    workdir=workdir) as r:
         assert r.start(), r.host.last_error
         r.run_until(r.clock_ns + 10**9)
@@ -158,14 +156,14 @@ def test_uploader_sends_whole_files_and_resumes_from_its_ledger(example, wasi_sd
         assert any("3 part(s) on the card" in line for _, line in r.logs)
 
 
-def test_uploader_retries_a_part_the_device_holds(example, wasi_sdk) -> None:
+def test_uploader_retries_a_part_the_device_holds(example, wasi_sdk, ego) -> None:
     """EBUSY on open (a recording, the device's own upload or a format holds
     the session) is not "gone from the card": the part waits for the next
     30 s rescan and is sent then."""
     root = example("recording_uploader")
     project, module = _compiled(root, wasi_sdk)
     settings = {"endpoint": "http://192.168.1.10:8000"}
-    with _uploader(root, module, project, settings, http=[HttpStub(status=200)]) as r:
+    with _uploader(root, module, project, ego, settings, http=[HttpStub(status=200)]) as r:
         held_until = r.clock_ns + 10 * 10**9
         real_open = r.open_recording
 

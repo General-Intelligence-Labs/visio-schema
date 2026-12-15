@@ -11,11 +11,10 @@ from visio_schema.plugin.profiles import load_profiles
 from visio_schema.plugin.runner import Runner
 from visio_schema.plugin.scenario import run_scenario
 
-EGO = load_profiles(["rv1106-ego"])[0]
 _NOOP_EVENT = "void visio_event(int32_t k, int32_t h, int32_t s, int64_t v) {}\n"
 
 
-def _run(project, module, *, profile=EGO, until_ms: int = 100) -> Runner:
+def _run(project, module, profile, *, until_ms: int = 100) -> Runner:
     r = Runner(module, project.manifest, profile)
     r.start()
     r.run_until(r.clock_ns + until_ms * 1_000_000)
@@ -105,13 +104,13 @@ int32_t visio_init(void) {
 """ + _NOOP_EVENT
 
 
-def test_the_abi_refuses_without_trapping(make_plugin) -> None:
+def test_the_abi_refuses_without_trapping(make_plugin, ego) -> None:
     project, module = make_plugin(_PROBE, storage_kb=64, tables="""
 [[outputs]]
 topic = "motion"
 schema_name = "foxglove.Log"
 """)
-    r = _run(project, module)
+    r = _run(project, module, ego)
     assert r.running, r.host.last_error
     v = _values(r)
     assert v["log_bad_pointer"] == v["log_bad_level"] == v["read_outside_event"] == "-3"
@@ -151,9 +150,9 @@ int32_t visio_init(void) {
 """ + _NOOP_EVENT
 
 
-def test_a_request_needing_an_unknown_feature_is_unsupported(make_plugin) -> None:
+def test_a_request_needing_an_unknown_feature_is_unsupported(make_plugin, ego) -> None:
     project, module = make_plugin(_FEATURE_PROBE, top="network = true")
-    r = _run(project, module)
+    r = _run(project, module, ego)
     assert r.running, r.host.last_error
     v = _values(r)
     assert v["plain"] == "1"
@@ -195,7 +194,7 @@ void visio_event(int32_t k, int32_t h, int32_t s, int64_t v) {
 """
 
 
-def test_publish_and_command_stop_at_the_boards_allowance(make_plugin) -> None:
+def test_publish_and_command_stop_at_the_boards_allowance(make_plugin, ego) -> None:
     """What a plugin sends costs the device outside the plugin's CPU budget,
     so the profile bounds it per second: past it, ERROR_LIMIT, not a queue."""
     project, module = make_plugin(_ALLOWANCE_PROBE, tables="""
@@ -203,10 +202,10 @@ def test_publish_and_command_stop_at_the_boards_allowance(make_plugin) -> None:
 topic = "motion"
 schema_name = "foxglove.Log"
 """)
-    r = _run(project, module, until_ms=1500)
+    r = _run(project, module, ego, until_ms=1500)
     assert r.running, r.host.last_error
     v = _values(r)
-    rt = EGO.runtime
+    rt = ego.runtime
     assert v["too_big"] == "-2"  # larger than a whole second's bytes
     assert int(v["first_published"]) == rt["publish_messages_per_second"]
     assert v["first_publish_rc"] == v["later_publish_rc"] == v["command_rc"] == "-2"
@@ -233,26 +232,26 @@ void visio_event(int32_t k, int32_t h, int32_t s, int64_t v) {}
 """
 
 
-def test_publish_stops_at_the_boards_bytes_per_second(make_plugin) -> None:
+def test_publish_stops_at_the_boards_bytes_per_second(make_plugin, ego) -> None:
     """Larger messages run out of the second's bytes before its count."""
     project, module = make_plugin(_BYTES_PROBE, tables="""
 [[outputs]]
 topic = "motion"
 schema_name = "foxglove.Log"
 """)
-    r = _run(project, module)
+    r = _run(project, module, ego)
     assert r.running, r.host.last_error
     v = _values(r)
-    rt = EGO.runtime
+    rt = ego.runtime
     assert rt["publish_bytes_per_second"] // 1000 < rt["publish_messages_per_second"]
     assert int(v["sent"]) == rt["publish_bytes_per_second"] // 1000
     assert v["rc"] == "-2"
 
 
-def test_log_lines_past_the_boards_allowance_are_dropped_and_counted(make_plugin) -> None:
+def test_log_lines_past_the_boards_allowance_are_dropped_and_counted(make_plugin, ego) -> None:
     """A chatty plugin loses lines, not the device's log: past the second's
     allowance a line is dropped and counted."""
-    limit = EGO.runtime["log_lines_per_second"]
+    limit = ego.runtime["log_lines_per_second"]
     project, module = make_plugin(r"""
 #include <stdio.h>
 #include "visio_plugin.h"
@@ -262,7 +261,7 @@ int32_t visio_init(void) {
 }
 void visio_event(int32_t k, int32_t h, int32_t s, int64_t v) {}
 """ % (2 * limit))
-    r = _run(project, module)
+    r = _run(project, module, ego)
     assert r.running, r.host.last_error
     lines = [line for _, line in r.logs if line.startswith("line ")]
     assert lines == [f"line {i}" for i in range(limit)]
@@ -271,7 +270,7 @@ void visio_event(int32_t k, int32_t h, int32_t s, int64_t v) {}
 
 # ---- hostile plugins fail for the right reason ------------------------------------------------
 
-def test_an_endless_loop_hits_the_instruction_limit(make_plugin) -> None:
+def test_an_endless_loop_hits_the_instruction_limit(make_plugin, ego) -> None:
     project, module = make_plugin("""
 #include "visio_plugin.h"
 int32_t visio_init(void) { visio_timer(10, 0); return 0; }
@@ -279,15 +278,15 @@ void visio_event(int32_t k, int32_t h, int32_t s, int64_t v) {
     if (k == VISIO_EVENT_TIMER) { volatile unsigned x = 0; for (;;) x++; }
 }
 """)
-    r = _run(project, module)
+    r = _run(project, module, ego)
     assert not r.running
     c = r.counters()
     assert c["traps"] == 1
-    assert c["max_instructions_per_call"] == EGO.runtime["instructions_per_call"]
+    assert c["max_instructions_per_call"] == ego.runtime["instructions_per_call"]
     assert "instruction limit" in r.host.last_error
 
 
-def test_memory_stops_at_the_manifest_ceiling(make_plugin) -> None:
+def test_memory_stops_at_the_manifest_ceiling(make_plugin, ego) -> None:
     project, module = make_plugin(r"""
 #include <stdio.h>
 #include <stdlib.h>
@@ -300,13 +299,13 @@ int32_t visio_init(void) {
     return 0;
 }
 """ + _NOOP_EVENT, memory_kb=512)
-    r = _run(project, module)
+    r = _run(project, module, ego)
     assert r.running, (r.host.last_error, r.logs)
     assert 256 < int(_values(r)["allocated"]) < 512
     assert r.counters()["peak_memory_kb"] == 512
 
 
-def test_a_trap_stops_only_the_plugin(make_plugin) -> None:
+def test_a_trap_stops_only_the_plugin(make_plugin, ego) -> None:
     project, module = make_plugin("""
 #include "visio_plugin.h"
 int32_t visio_init(void) { visio_timer(10, 0); return 0; }
@@ -314,26 +313,26 @@ void visio_event(int32_t k, int32_t h, int32_t s, int64_t v) {
     if (k == VISIO_EVENT_TIMER) *(volatile int *)0x7FFFFFF0 = 1;
 }
 """)
-    r = _run(project, module)
+    r = _run(project, module, ego)
     assert not r.running and r.counters()["traps"] == 1
     assert "out of bounds" in r.host.last_error
 
 
-def test_exit_in_init_fails_the_start(make_plugin) -> None:
+def test_exit_in_init_fails_the_start(make_plugin, ego) -> None:
     project, module = make_plugin("""
 #include <stdlib.h>
 #include "visio_plugin.h"
 int32_t visio_init(void) { exit(3); }
 """ + _NOOP_EVENT)
-    r = Runner(module, project.manifest, EGO)
+    r = Runner(module, project.manifest, ego)
     assert not r.start()
     assert "exited with code 3" in r.host.last_error
 
 
-def test_init_failure_is_reported(make_plugin) -> None:
+def test_init_failure_is_reported(make_plugin, ego) -> None:
     project, module = make_plugin('#include "visio_plugin.h"\n'
                                   "int32_t visio_init(void) { return 7; }\n" + _NOOP_EVENT)
-    result = run_scenario(None, module, project.manifest, EGO)
+    result = run_scenario(None, module, project.manifest, ego)
     assert not result.passed
     assert any("visio_init" in f and "7" in f for f in result.failures), result.failures
 
@@ -400,7 +399,7 @@ def test_a_sound_name_is_judged_by_the_devices_sentence(host_lib) -> None:
     assert hostlib.sound_name_problems("a" * 33) != []
 
 
-def test_a_foreign_import_is_refused(make_plugin) -> None:
+def test_a_foreign_import_is_refused(make_plugin, ego) -> None:
     project, module = make_plugin("""
 #include "visio_plugin.h"
 __attribute__((import_module("env"), import_name("evil"))) int evil(void);
@@ -409,19 +408,19 @@ int32_t visio_init(void) { return evil(); }
     problems = build.module_problems(module, 256, hostlib.import_allowed)
     assert problems == ["imports the runtime does not provide: env.evil"]
     assert "env.evil" in hostlib.module_imports(module)  # as the core's loader sees it
-    r = Runner(module, project.manifest, EGO)
+    r = Runner(module, project.manifest, ego)
     assert not r.start() and "env.evil" in r.host.last_error
 
 
-def test_an_abi_mismatch_is_refused(make_plugin) -> None:
+def test_an_abi_mismatch_is_refused(make_plugin, ego) -> None:
     project, module = make_plugin('#include "visio_plugin.h"\n'
                                   "int32_t visio_init(void) { return 0; }\n" + _NOOP_EVENT)
     project.manifest.abi_version = 1
-    r = Runner(module, project.manifest, EGO)
+    r = Runner(module, project.manifest, ego)
     assert not r.start() and "ABI" in r.host.last_error
 
 
-def test_a_command_module_is_refused(make_plugin, wasi_sdk) -> None:
+def test_a_command_module_is_refused(make_plugin, wasi_sdk, ego) -> None:
     project, _ = make_plugin('#include "visio_plugin.h"\n'
                              "int32_t visio_init(void) { return 0; }\n" + _NOOP_EVENT)
     project.build.cflags.append("-mexec-model=command")
@@ -430,11 +429,11 @@ def test_a_command_module_is_refused(make_plugin, wasi_sdk) -> None:
     module = build.compile_plugin(project, wasi_sdk).read_bytes()
     assert any("_start" in p for p in build.module_problems(module, 256,
                                                              hostlib.import_allowed))
-    r = Runner(module, project.manifest, EGO)
+    r = Runner(module, project.manifest, ego)
     assert not r.start() and "_start" in r.host.last_error
 
 
-def test_the_cpu_budget_fails_a_scenario(make_plugin) -> None:
+def test_the_cpu_budget_fails_a_scenario(make_plugin, ego) -> None:
     """2M instructions every 100 ms is 20M/s: twice the 10 % of a core the
     rv1106 profile allows at its measured 100M instructions per second."""
     project, module = make_plugin("""
@@ -446,7 +445,7 @@ void visio_event(int32_t k, int32_t h, int32_t s, int64_t v) {
     for (int i = 0; i < 400000; i++) x += i;
 }
 """, tests={"busy": "duration_ms = 10000\n"})
-    result = run_scenario(project.tests[0], module, project.manifest, EGO)
+    result = run_scenario(project.tests[0], module, project.manifest, ego)
     assert not result.passed
     (failure,) = result.failures
     assert "over the 10 % budget" in failure
@@ -528,7 +527,7 @@ void visio_event(int32_t kind, int32_t handle, int32_t size, int64_t value) {
 """
 
 
-def test_sdk_helpers(make_plugin) -> None:
+def test_sdk_helpers(make_plugin, ego) -> None:
     from visio_schema.v1.plugin import abi_pb2
 
     project, module = make_plugin(_HELPERS, tables="""
@@ -539,7 +538,7 @@ topic = "/test/in"
 topic = "req"
 schema_name = "visio_schema.v1.plugin.HttpRequest"
 """)
-    r = _run(project, module)
+    r = _run(project, module, ego)
     assert r.running, r.host.last_error
     done = abi_pb2.HttpDone(error=abi_pb2.ERROR_NETWORK, error_message="tls: refused",
                             status=503)
