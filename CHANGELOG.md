@@ -11,6 +11,27 @@ bump the MINOR version.
 Add optional `SystemHealth.fan_rpm` telemetry. A present zero is a valid
 tachometer reading.
 
+### Ingest API: R2 multipart uploads with CRC-64/NVME
+
+On Cloudflare R2, the rig now uploads an Ingest API file larger than 16 MiB in
+parts, with a full-object CRC-64/NVME checksum, and resumes an interrupted file
+from its last complete part
+([`docs/protocol/ingest-api.md`](docs/protocol/ingest-api.md) §4.4–§4.5).
+
+- The stored `ETag` of such a file is not an MD5, so its commit entry adds
+  `crc64nvme`: the canonical Base64 of the checksum's 8 bytes. The service
+  checks it against the value R2 returns on a `HEAD` with
+  `x-amz-checksum-mode: ENABLED`.
+- A part that declares `crc64nvme` appends `:CRC64NVME:<crc64nvme>` to its
+  `content_digest` line. A service that ignores the field signs a different
+  digest, and the rig never accepts its receipt, so a service used with R2
+  must implement it. Sessions on every other store digest as before.
+- R2 credentials need object read as well as write on the folder: the rig
+  lists a file's uploaded parts to resume it, and reads the file's checksum
+  back.
+- `visio_schema.ingest.ManifestEntry` gains `crc64nvme`. The C++ codec's
+  `wire/codec/crc64.hpp` gains `Crc64NvmeUpdate` beside `Crc64EcmaUpdate`.
+
 ### Plugins (ABI 0, preview)
 
 A device can run one user-installed WebAssembly plugin, with the phone app's
@@ -74,18 +95,6 @@ A head publishes a USB tactile glove under `/glove_<side>/tactile/0` with an
 `APPROXIMATE` layout. `visio-display` now draws APPROXIMATE and MEASURED tactile
 layouts at their own coordinates instead of reshaping them as a JQ grid. No
 message changes.
-
-### Ingest API: optional upload reports
-
-Add `POST /v1/uploads/{upload_id}/report` to the Ingest API
-([`docs/protocol/ingest-api.md`](docs/protocol/ingest-api.md) §4.7): a rig
-holding an upload reports every 60 seconds while it has a backlog, after each
-failed or interrupted attempt, and once when it has caught up. It reports state
-and reason, progress, attempt counts, the Wi-Fi link, live-stream viewers, and
-its last 32 failures. Optional on both sides and advisory: the rig ignores the
-reply and stops reporting to a service that answers `404`, `405` or `501`; the
-service must not let a report change an upload. Existing services and rigs are
-unaffected.
 
 ### SD startup and insertion status
 

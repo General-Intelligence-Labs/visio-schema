@@ -7,6 +7,7 @@ pin the committed file to the generator so neither can drift alone.
 """
 
 import base64
+import dataclasses
 import hashlib
 import hmac
 
@@ -173,6 +174,30 @@ def test_manifest_binds_nvme() -> None:
     gen = _golden.load_generator("gen_ingest_vectors")
     assert manifest_lines(gen.NVME_MANIFEST) == text("nvme_digest.parts")
     assert content_digest(gen.NVME_MANIFEST) == text("nvme_digest.value")
+
+
+# The manifest as the published spec states it. A service implements
+# docs/protocol/ingest-api.md, not this package, so every field the reference
+# digests must be named there and its worked example must be this exact line.
+SPEC = (_golden.REPO / "docs/protocol/ingest-api.md").read_text()
+# ManifestEntry field -> its key in the commit request.
+_COMMIT_KEYS = {"name": "name", "size": "bytes", "md5": "md5", "crc64nvme": "crc64nvme"}
+
+
+def test_spec_names_every_manifest_field() -> None:
+    assert set(_COMMIT_KEYS) == {f.name for f in dataclasses.fields(ManifestEntry)}
+    for key in _COMMIT_KEYS.values():
+        assert f'"{key}":' in SPEC, key
+
+
+def test_spec_worked_example_is_the_reference_line() -> None:
+    # The spec's example part holds the ASCII text 123456789; its CRC-64/NVME
+    # is the catalogue check value.
+    (entry,) = _golden.load_generator("gen_ingest_vectors").NVME_MANIFEST
+    assert entry.md5 == hashlib.md5(b"123456789").hexdigest()
+    assert base64.b64decode(entry.crc64nvme) == (0xAE8B14860A799888).to_bytes(8, "big")
+    assert f"\n{manifest_lines([entry])}```" in SPEC
+    assert f"`{content_digest([entry])}`" in SPEC
 
 
 @pytest.mark.parametrize(

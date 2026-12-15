@@ -64,7 +64,8 @@ requires your replies to be signed (§4.2).
 | **Folder** | `bucket` + `prefix`, chosen by you. Each session's parts and its `session.json` are written to `<prefix><session_key>/`. |
 | **Commit** | The rig telling your service "these sessions are fully uploaded". Your service verifies each one and answers per session. |
 | **Receipt** | A per-session signature in the commit response. It proves your service accepted the session. The rig deletes local files only on a valid receipt. |
-| **`md5`** | The MD5 of a file, as 32 lowercase hex characters. The rig computes it while sending each file, and it is the only checksum the rig sends. It is the checksum every supported store already keeps for a file uploaded in one PUT (the `ETag`, `md5Hash` or `Content-MD5`), so your service can check it without reading the file. |
+| **`md5`** | The MD5 of a file, as 32 lowercase hex characters. The rig computes it while sending each file. It is the checksum every supported store already keeps for a file uploaded in one PUT (the `ETag`, `md5Hash` or `Content-MD5`), so your service can check it without reading the file. |
+| **`crc64nvme`** | The CRC-64/NVME of a whole file, as the canonical Base64 of its 8 big-endian bytes (12 characters). The rig sends it only for a file it uploaded to Cloudflare R2 in parts (§4.4), whose stored `ETag` is not an MD5; R2 keeps this checksum for the file instead. |
 
 ### 2.2 The API at a glance
 
@@ -76,7 +77,7 @@ the rig's uploads are going, and the rig works the same without it.
 |---|---|---|
 | **Purpose** | Tell the rig where to upload, or renew its credentials | Confirm sessions that are fully uploaded |
 | **The rig calls it** | When it has something to upload and holds no valid credentials, or its credentials have less than 15 minutes left | As soon as each session's last file lands |
-| **The rig sends** | Its `device_id`, its backlog (sessions, files, bytes), the credential types it supports, and its current `upload_id` if it has one | For each session: its `session_key` and its files (recordings and `session.json`) with sizes and MD5; plus what is still left on the card |
+| **The rig sends** | Its `device_id`, its backlog (sessions, files, bytes), the credential types it supports, and its current `upload_id` if it has one | For each session: its `session_key` and its files (recordings and `session.json`) with sizes and MD5, and CRC64/NVME for a file sent in parts; plus what is still left on the card |
 | **You return** | An `upload_id`, a bucket and folder, temporary credentials for that folder, and when they expire | For each session: `committed` with a signed receipt, `pending` if you are still checking, or `incomplete`, `invalid` or `conflict`. Always, the upload's id and state (`open` or `closed`) |
 | **Full spec** | §4.3 | §4.5 |
 
@@ -184,7 +185,8 @@ The key points:
   rig frees its card space right away.
 - **Checking a session is one request:** a `LIST` of its folder returns every
   file's size and stored MD5, which you compare with the commit. No file is
-  read back (§4.5).
+  read back (§4.5). A file sent to R2 in parts adds one `HEAD` for its stored
+  CRC64/NVME.
 - **Renewing credentials is just calling `initiate` again**, naming the
   current upload (steps 13–14).
 - **`remaining: 0`** on the last commit (step 19) tells you the rig has caught
@@ -461,7 +463,10 @@ Starts an upload, continues an existing one, or renews its credentials.
 **Grant write-only access to the folder.** For example, on AWS: `s3:PutObject`
 on `arn:aws:s3:::<bucket>/<prefix>*`; on Aliyun: `oss:PutObject` on
 `acs:oss:*:*:<bucket>/<prefix>*`.
-- The rig never lists, reads or deletes in your bucket.
+- The rig never lists, reads or deletes in your bucket, with one exception:
+  on Cloudflare R2, for a file it sends in parts, it lists that file's
+  uploaded parts to resume it, and reads the file's metadata (`HEAD`) to check
+  its CRC-64/NVME. Grant R2 credentials object read and write on the folder.
 - It may overwrite a file of its own: it re-sends a file you reported as
   `mismatched` (§4.5).
 
@@ -476,13 +481,19 @@ uploaded last, its `session.json`:
 
 For example: `rigs/e54a1de522f7e0f1/up_01J9Z4QX/8f1c…/ego_0000.mcap`.
 
-**Two settings keep checking fast.** Your service checks files by the MD5 the
-store keeps (§4.5), which requires that:
-- each file is uploaded in a single PUT, which is how the rig uploads (a
-  multipart upload's `ETag` is not an MD5);
-- on AWS S3, the ingest bucket does not use SSE-KMS or customer-provided-key
-  encryption, under which the `ETag` is not an MD5 either. Default encryption
-  (SSE-S3) is fine.
+**How the rig uploads a file decides how you check it** (§4.5):
+- **One PUT**, for every file except the next case. The store keeps the file's
+  MD5, so you check it by that. On AWS S3 this requires that the ingest bucket
+  does not use SSE-KMS or customer-provided-key encryption, under which the
+  `ETag` is not an MD5. Default encryption (SSE-S3) is fine.
+- **In parts, on Cloudflare R2**, for a file larger than 16 MiB. The rig starts
+  a multipart upload with a full-object CRC-64/NVME checksum
+  (`x-amz-checksum-algorithm: CRC64NVME`, `x-amz-checksum-type: FULL_OBJECT`),
+  and an interrupted file resumes from its last complete part. The stored
+  `ETag` is not an MD5, so the commit also declares the file's `crc64nvme`,
+  which R2 returns on a `HEAD` with `x-amz-checksum-mode: ENABLED` (in
+  `x-amz-checksum-crc64nvme`). The rig itself checks that value before it
+  commits, so R2 credentials need read as well as write access (above).
 
 **"Create only if absent" is best effort.** The rig sends each first attempt
 with the cloud's no-overwrite condition (`If-None-Match: *`,
@@ -528,6 +539,7 @@ per request.
 | `session_key` | The session's id (32 hex characters). Files are under `<prefix><session_key>/`. |
 | `session` | The folder name on the rig's card, for humans. Not unique across cards. |
 | `parts` | Every recording file of the session, in name order, with size and `md5`. |
+| `crc64nvme` | On a file the rig uploaded to Cloudflare R2 in parts (§4.4) only, so on R2 both parts above would carry it: the file's CRC-64/NVME, as the canonical Base64 of its 8 big-endian bytes, e.g. `"crc64nvme": "rosUhgp5mIg="`. Absent on every other file. |
 | `metadata_file` | The session's `session.json`, uploaded to the same folder after the parts, with its size and `md5`. Always present. |
 | `remaining` | What is still on the card and not yet committed, after this request. `sessions: 0` means the rig has caught up. |
 
@@ -552,8 +564,13 @@ the whole session:
 Then, for each listed file, the parts and `metadata_file`:
 
 1. It exists with the declared size (**required**).
-2. Its stored MD5 equals the declared `md5` (**required** when `md5` is
-   present).
+2. If it declares `crc64nvme`: its stored CRC-64/NVME equals it
+   (**required**). R2 returns it on a `HEAD` of the file with
+   `x-amz-checksum-mode: ENABLED`, in `x-amz-checksum-crc64nvme`; the list
+   response does not carry it. Skip the MD5 check for this file, because its
+   `ETag` is not an MD5.
+3. Otherwise, its stored MD5 equals the declared `md5` (**required** when
+   `md5` is present).
 
 A missing or different file, `session.json` included, makes the entry
 `incomplete`. The rig deletes its copy once you sign, so this is your last
@@ -613,10 +630,25 @@ A `closed` here is the normal way to end a batch (§3.4) or to move a rig at
 once (§3.5). It differs from `410 upload_closed` (§4.6), which also refuses the
 commit itself.
 
-`content_digest` is computed by **your service**: the hex SHA-256 of the
-lines `"<name>:<bytes>:<md5>\n"` for each part, in name order, using the values
-you checked. It covers the recording files only, not `session.json`,
-and it identifies duplicate recordings.
+`content_digest` is computed by **your service**: the hex SHA-256 of one
+line per part, using the values you checked. It covers the recording files
+only, not `session.json`, and it identifies duplicate recordings.
+
+- A line is `"<name>:<bytes>:<md5>\n"`. A missing `md5` is written as empty.
+- A part that declares `crc64nvme` appends `":CRC64NVME:<crc64nvme>"` before
+  the newline.
+- Lines are ordered by the part name's UTF-8 bytes, not by the whole line
+  (which would put `a2` before `a`).
+
+For example, a 9-byte part `ego_0000.mcap` holding the ASCII text `123456789`,
+uploaded in parts, has this line:
+
+```
+ego_0000.mcap:9:25f9e794323b453885f5181f1b624d0b:CRC64NVME:rosUhgp5mIg=
+```
+
+and a session of that part alone has the `content_digest`
+`602057914c46a876348ed067b636c1e56bd451739546ddd55f5c089ee5a224a7`.
 
 **Each session stands alone.** One bad session never blocks the others in the
 same request. **Commits are idempotent:** committing the same session again
@@ -801,8 +833,10 @@ because it uploads one file at a time.
 **Why MD5, and not SHA-256?**
 Because it is the checksum every supported store already keeps, so you check a
 whole session with one `LIST` and never read a file back. The rig computes it
-while sending each file, with no second read, and sends no other checksum: one
-pass over each byte is all its small embedded processor spends. A SHA-256
+while sending each file, with no second read: one pass over each byte is all
+its small embedded processor spends. The one exception is a file uploaded to
+R2 in parts, whose stored `ETag` is not an MD5; there the rig adds the
+CRC-64/NVME that R2 keeps for the whole file, computed in the same pass. A SHA-256
 would only be stored by S3, and only if the rig hashed every 256 MB file
 before sending it, a full extra read. MD5 is not collision-proof between two
 files an attacker crafts together, but matching the MD5 of a file the rig
@@ -893,7 +927,8 @@ internal; the rig doesn't need it.
    apply to a whole bucket. Would you accept a dedicated service account per
    rig or per batch? Or would you rather we added per-file signed URLs, at the
    cost of one extra API call per file?
-2. **Re-sending large files.** An interrupted file is re-sent from the start
-   (up to ~256 MB, about 45 seconds at typical Wi-Fi rates). Is that
-   acceptable on your networks, or do you need resume within a file (multipart
-   upload)?
+2. **Re-sending large files.** On Cloudflare R2, a file over 16 MiB is sent
+   in parts and resumes from its last complete part (§4.4). On every other
+   store, an interrupted file is re-sent from the start (up to ~256 MB, about
+   45 seconds at typical Wi-Fi rates). Is that acceptable on your networks, or
+   do you need resume within a file there too?
