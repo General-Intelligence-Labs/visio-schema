@@ -2,15 +2,21 @@
 # of their own: WAMR's runtime_lib.cmake sets directory-wide definitions and
 # include paths that must not reach the wire library's targets.
 #
-#   visio_plugin_core  static: the core + WAMR, for the device's plugin runtime
-#   visio_plugin_host  shared: the same plus the C API, for the SDK's ctypes
-#                      host runner (libvisio_plugin_host.so / .dylib)
+#   visio_plugin_package  static: the package rules and limit profiles, no
+#                         WAMR (package/CMakeLists.txt)
+#   visio_plugin_core     static: the core + WAMR, for the device's plugin runtime
+#   visio_plugin_host     shared: the core, the package rules and the C API,
+#                         for the SDK's ctypes host runner
+#                         (libvisio_plugin_host.so / .dylib)
 #
-# Configurable on its own too (`make plugin-host`): it needs neither nanopb
-# nor OpenSSL nor the wire library.
+# Configurable on its own too (`make plugin-host`): it needs neither OpenSSL
+# nor the wire library, only nanopb and `make gen`'s plugin bindings.
 cmake_minimum_required(VERSION 3.20)
 project(visio_plugin_host C CXX ASM)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)  # the core goes into a shared library
+
+# First, so that WAMR's directory-wide settings below never reach it.
+add_subdirectory(package)
 
 set(WAMR_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/wamr")
 if(NOT EXISTS "${WAMR_ROOT_DIR}/build-scripts/runtime_lib.cmake")
@@ -114,10 +120,13 @@ target_compile_options(visio_plugin_core PRIVATE -Wall -Wextra)
 add_library(visio::plugin_core ALIAS visio_plugin_core)
 
 # ---- the C API, as a shared library for ctypes ------------------------------
-add_library(visio_plugin_host SHARED c_api.cc)
+# The package rules decode with nanopb: this library is a final link, so it
+# carries nanopb's runtime and the plugin bindings itself.
+add_library(visio_plugin_host SHARED c_api.cc c_api_package.cc ${VISIO_PLUGIN_NANOPB_SOURCES})
 target_include_directories(visio_plugin_host PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
-target_link_libraries(visio_plugin_host PRIVATE visio_plugin_core)
+target_link_libraries(visio_plugin_host PRIVATE visio_plugin_core visio_plugin_package)
 set_target_properties(visio_plugin_host PROPERTIES
+  C_VISIBILITY_PRESET hidden
   CXX_VISIBILITY_PRESET hidden
   VISIBILITY_INLINES_HIDDEN ON)
 target_compile_options(visio_plugin_host PRIVATE -Wall -Wextra)

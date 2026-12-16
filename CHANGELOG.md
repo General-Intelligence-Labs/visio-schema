@@ -13,6 +13,11 @@ An upload report event (`docs/protocol/ingest-api.md` §4.7) gains an optional
 R2, `x-amz-request-id` on S3, and so on), which is what a store's support needs
 to investigate a failure. Optional: older rigs omit it, older services ignore it.
 
+### Fan speed telemetry
+
+Add optional `SystemHealth.fan_rpm` telemetry. A present zero is a valid
+tachometer reading.
+
 ### Plugins (ABI 0, preview)
 
 A device can run one user-installed WebAssembly plugin, with the phone app's

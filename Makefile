@@ -217,6 +217,9 @@ gen: lint
 	# writer / DeviceInfo announce reads these precomputed bytes. Built host-side
 	# where full libprotobuf exists.
 	$(PYTHON) scripts/gen_schema_blobs.py $(NANOPB_GEN)
+	# ---- Python: nanopb.options' max_size / max_count per field, so a client
+	# keeps a field inside the device's decode buffer without a copied number.
+	$(PYTHON) scripts/gen_nanopb_bounds.py --python $(PY_PKG)/visio_schema/wire/nanopb_bounds.py
 
 test: gen
 	@$(PYTHON) tests/test_imports.py
@@ -283,3 +286,4 @@ clean:
 	rm -rf $(NANOPB_GEN) cpp/build examples/cpp/build dist build
 	find $(PY_PKG)/visio_schema \( -name '*_pb2.py' -o -name '*_pb2.pyi' \) -delete
 	rm -rf $(PY_PKG)/visio_schema/foxglove
+	rm -f $(PY_PKG)/visio_schema/wire/nanopb_bounds.py

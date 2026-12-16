@@ -16,16 +16,9 @@ from visio_schema.plugin import build, cli, toolchain, wasm
 from visio_schema.plugin import host as hostlib
 from visio_schema.plugin.device import DeviceLink, PluginClient, PluginCommandError, open_link
 from visio_schema.plugin.manifest import ManifestError, load_project
-from visio_schema.plugin.package import (
-    config_bytes,
-    limit_problems,
-    pack,
-    schema_problems,
-    sound_problems,
-    unpack,
-)
+from visio_schema.plugin.package import limit_problems, pack, package_problems, unpack
 from visio_schema.plugin.profiles import load_profiles
-from visio_schema.plugin.runner import _digester, core_limits, topic_matches
+from visio_schema.plugin.runner import core_limits, topic_matches
 from visio_schema.v1.control import command_pb2, command_result_pb2, plugin_pb2
 from visio_schema.v1.plugin import abi_pb2, manifest_pb2
 from visio_schema.v1.service.device_info.device_info_pb2 import Channel, DeviceInfo
@@ -58,6 +51,7 @@ def test_header_log_levels_are_foxglove_levels() -> None:
     assert _header_enum("VISIO_LOG_") == levels
 
 
+@pytest.mark.usefixtures("host_lib")
 def test_header_abi_version_is_one_every_profile_runs() -> None:
     (version,) = re.findall(r"#define VISIO_ABI_VERSION (\d+)", HEADER.read_text())
     for profile in load_profiles():
@@ -100,6 +94,7 @@ profiles = ["rv1106-ego"]
 """
 
 
+@pytest.mark.usefixtures("host_lib")
 def test_load_project(tmp_path) -> None:
     (tmp_path / "plugin.toml").write_text(_TOML)
     (tmp_path / "tests").mkdir()
@@ -117,7 +112,6 @@ def test_load_project(tmp_path) -> None:
     assert (p.build.defines, p.build.stack_kb, p.build.profiles) == (["X=1"], 16, ["rv1106-ego"])
     assert [t.name for t in p.tests] == ["a.toml", "b.toml"]
     assert p.package_name == "com.example.motion-1.2.3.vplugin"
-    assert config_bytes(m) == len("threshold") + len("0.3")
 
 
 @pytest.mark.parametrize("edit, complaint", [
@@ -129,9 +123,25 @@ def test_load_project(tmp_path) -> None:
     (('type = "number"', 'type = "float"'), "type must be one of"),
     (('moving = "moving.wav"', '"Moving" = "moving.wav"'), "sound 'Moving'"),
 ])
+@pytest.mark.usefixtures("host_lib")
 def test_manifest_rules(tmp_path, edit, complaint) -> None:
     (tmp_path / "plugin.toml").write_text(_TOML.replace(*edit))
     with pytest.raises(ManifestError, match=re.escape(complaint)):
+        load_project(tmp_path)
+
+
+# The proto counts characters, as the device does: a 22-character Chinese name
+# is 66 bytes, and the device once refused at COMMIT what this had built.
+@pytest.mark.usefixtures("host_lib")
+def test_lengths_are_characters(tmp_path) -> None:
+    def named(n: int) -> None:
+        (tmp_path / "plugin.toml").write_text(
+            _TOML.replace('name = "Motion"', f'name = "{"插" * n}"'))
+
+    named(64)
+    assert load_project(tmp_path).manifest.name == "插" * 64
+    named(65)
+    with pytest.raises(ManifestError, match="name: 1 to 64 characters"):
         load_project(tmp_path)
 
 
@@ -245,11 +255,16 @@ def test_pack_round_trip_is_deterministic() -> None:
         unpack(bad)
 
 
+def _sound_problems(name: str, wav: bytes) -> list[str]:
+    return package_problems(pack(_manifest(), b"m", {name: wav}))
+
+
+@pytest.mark.usefixtures("host_lib")
 def test_sound_problems() -> None:
-    assert sound_problems("ok", _wav()) == []
-    assert "48000 Hz" in sound_problems("hi", _wav(rate=48000))[0]
-    assert "2 channel" in sound_problems("st", _wav(channels=2))[0]
-    assert sound_problems("x", b"not a wav") == ["sound 'x': not a RIFF/WAVE file"]
+    assert _sound_problems("ok", _wav()) == []
+    assert "48000 Hz" in _sound_problems("hi", _wav(rate=48000))[0]
+    assert "2 channel" in _sound_problems("st", _wav(channels=2))[0]
+    assert _sound_problems("x", b"not a wav") == ["sound 'x': not a RIFF/WAVE file"]
     # What the device's parser refuses, the SDK refuses too.
     good = _wav()
     data_at = good.index(b"data")
@@ -261,21 +276,23 @@ def test_sound_problems() -> None:
     cut = good[:-2]
     for wav, why in ((no_data, "no data chunk"), (data_first, "data chunk before fmt"),
                      (cut, "truncated chunk")):
-        assert sound_problems("x", wav) == [f"sound 'x': {why}"], why
+        assert _sound_problems("x", wav) == [f"sound 'x': {why}"], why
 
 
+@pytest.mark.usefixtures("host_lib")
 def test_schema_problems() -> None:
     m = _manifest()
     m.outputs.add(topic="a", schema_name="foxglove.Log")
     m.outputs.add(topic="b", schema_name="com.example.MotionEvent")
-    (p,) = schema_problems(m, b"")
+    (p,) = package_problems(pack(m, b"m", {}))
     assert "com.example.MotionEvent" in p
     fds = descriptor_pb2.FileDescriptorSet()
     f = fds.file.add(name="motion.proto", package="com.example")
     f.message_type.add(name="MotionEvent")
-    assert schema_problems(m, fds.SerializeToString()) == []
+    assert package_problems(pack(m, b"m", {}, fds.SerializeToString())) == []
 
 
+@pytest.mark.usefixtures("host_lib")
 def test_limit_problems() -> None:
     lim = plugin_pb2.PluginLimits(abi_versions=[0], max_package_bytes=10_000,
                                   max_memory_kb=256, max_storage_kb=64, max_output_topics=1,
@@ -293,6 +310,7 @@ def test_limit_problems() -> None:
 
 # ---- profiles -------------------------------------------------------------------------
 
+@pytest.mark.usefixtures("host_lib")
 def test_profiles() -> None:
     profiles = {p.name: p for p in load_profiles()}
     assert set(profiles) == {"rv1106-ego", "rv1126b-head"}
@@ -324,6 +342,7 @@ def test_topic_matches(pattern, topic, hit) -> None:
     assert topic_matches(pattern, topic) is hit
 
 
+@pytest.mark.usefixtures("host_lib")
 @pytest.mark.parametrize("algorithm, check", [
     (abi_pb2.DIGEST_CRC32, "cbf43926"),
     (abi_pb2.DIGEST_CRC32C, "e3069283"),
@@ -332,10 +351,19 @@ def test_topic_matches(pattern, topic, hit) -> None:
 ])
 def test_digests_match_the_device(algorithm, check) -> None:
     """The check values the C++ digest tests use."""
-    d = _digester(algorithm)
+    d = hostlib.Digest(algorithm)
     d.update(b"1234")
     d.update(b"56789")
     assert d.digest().hex() == check
+    assert d.digest().hex() == check  # final once, read again
+    with pytest.raises(ValueError, match="after digest"):
+        d.update(b"0")
+
+
+@pytest.mark.usefixtures("host_lib")
+def test_an_unknown_digest_algorithm_is_refused() -> None:
+    with pytest.raises(ValueError, match="no digest algorithm 99"):
+        hostlib.Digest(99)
 
 
 # ---- the device client ---------------------------------------------------------------------
@@ -520,6 +548,7 @@ def test_a_serial_port_that_cannot_be_opened_says_so(tmp_path) -> None:
 
 # ---- the CLI without a toolchain -------------------------------------------------------------
 
+@pytest.mark.usefixtures("host_lib")
 def test_cli_new(tmp_path, capsys) -> None:
     root = tmp_path / "Button Counter"
     assert cli.main(["new", str(root)]) == 0
@@ -530,6 +559,7 @@ def test_cli_new(tmp_path, capsys) -> None:
     assert "not empty" in capsys.readouterr().err
 
 
+@pytest.mark.usefixtures("host_lib")
 def test_cli_inspect(tmp_path, capsys) -> None:
     m = _manifest()
     m.network = True
@@ -549,6 +579,7 @@ def test_cli_inspect(tmp_path, capsys) -> None:
         assert text in out
 
 
+@pytest.mark.usefixtures("host_lib")
 def test_a_wasi_sdk_path_that_is_not_one_is_an_error(tmp_path, monkeypatch, capsys) -> None:
     monkeypatch.setenv("WASI_SDK_PATH", str(tmp_path / "nowhere"))
     with pytest.raises(toolchain.ToolchainError, match="nowhere: not a wasi-sdk"):

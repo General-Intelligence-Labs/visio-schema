@@ -30,6 +30,7 @@ import json
 import re
 from typing import NamedTuple
 
+from ..wire.nanopb_bounds import NANOPB_MAX_COUNT, NANOPB_MAX_SIZE
 from .fields import (
     _err,
     _int_in_range,
@@ -45,7 +46,6 @@ from .ingest import (
 __all__ = [
     "BITRATE_KBPS",
     "DEFAULT_STORAGE_PREFIX",
-    "DEVICE_MAX_SIZE",
     "ENDPOINT_TEMPLATES",
     "FALLBACK_PROVIDER",
     "MAX_BYTES",
@@ -121,49 +121,32 @@ SEAL_EXPIRES = "exp"
 # carry. `rko` is proof-of-ownership, not a setting, so it is never listed.
 SEALED_HAS = (SEAL_STORAGE_SECRET, SEAL_RECORDING_KEY)
 
+# The fields below are Command bodies (proto/visio_schema/v1/control/).
+_CONTROL = "visio_schema.v1.control."
+
 # The device's nanopb decode buffer for a sealed field
-# (`proto/nanopb.options`: SetStorage/TestStorage/SetRecordingKey `.sealed`).
-# nanopb does not truncate an oversized field — it fails pb_decode, so the
-# device discards the whole Command and answers nothing. The generator must
-# therefore refuse to print a code it knows no device can apply.
-# `tests/test_nanopb_options.py` pins this against the options file.
-SEALED_MAX_BYTES = 384
+# (`proto/nanopb.options`: SetStorage/TestStorage/SetRecordingKey `.sealed`,
+# which `tests/test_nanopb_options.py` holds equal). A bytes field: the
+# capacity exactly, no NUL. nanopb does not truncate an oversized field — it
+# fails pb_decode, so the device discards the whole Command and answers
+# nothing. The generator must therefore refuse to print a code it knows no
+# device can apply.
+SEALED_MAX_BYTES = NANOPB_MAX_SIZE[_CONTROL + "SetStorage.sealed"]
 
 DEFAULT_STORAGE_PREFIX = "recordings/"
 
 
-# The device's static nanopb decode buffers, in BYTES *including* the NUL
-# terminator (proto/nanopb.options). A user-typed value longer than
-# max_size-1 bytes overflows: nanopb does not truncate, it fails pb_decode, so
-# the device drops the whole Command and answers nothing while the app scanning
-# the code waits out its timeout with no reason to show. The generator refuses
-# to print a code it knows no device can apply. `tests/test_nanopb_options.py`
-# pins these against the options file; the app keeps the same caps in
+# The device's static nanopb decode buffers (proto/nanopb.options, read through
+# visio_schema.wire.nanopb_bounds). A user-typed value longer than the buffer
+# overflows: nanopb does not truncate, it fails pb_decode, so the device drops
+# the whole Command and answers nothing while the app scanning the code waits
+# out its timeout with no reason to show. The generator refuses to print a code
+# it knows no device can apply; the app keeps the same caps in
 # settings-payload.ts.
-DEVICE_MAX_SIZE = {
-    "SetRecordingMeta.task": 256,
-    "SetRecordingMeta.location": 512,
-    "SetRecordingMeta.message": 1024,
-    "SetRecordingMeta.capturer": 256,
-    "SetStorage.endpoint_url": 128,
-    "SetStorage.region": 32,
-    "SetStorage.bucket": 64,
-    "SetStorage.access_key_id": 64,
-    "SetStorage.secret_access_key": 64,
-    "SetStorage.prefix": 128,
-    "SetStorage.destination_hint": 64,
-    "ConnectWifi.ssid": 33,
-    "ConnectWifi.passphrase": 64,
-    "RequiredDevice.role": 16,
-    "RequiredDevice.side": 8,
-    "RequiredDevice.unit": 32,
-}
-
-
 def _usable_bytes(proto_field: str) -> int:
-    """Bytes a field can carry: the buffer, less the NUL nanopb reserves.
-    A 64-byte buffer holds 63 bytes of text."""
-    return DEVICE_MAX_SIZE[proto_field] - 1
+    """Bytes a string field of a Command body can carry: its buffer, less the
+    NUL nanopb reserves. A 64-byte buffer holds 63 bytes of text."""
+    return NANOPB_MAX_SIZE[_CONTROL + proto_field] - 1
 
 
 # The required-devices gate (proto/visio_schema/v1/control/required_devices.proto).
@@ -177,7 +160,7 @@ REQUIRED_DEVICE_ROLES = ("gripper", "glove", "wrist", "stereo_addon", "vive")
 REQUIRED_DEVICE_SIDES = ("left", "right")
 # Roles that come in a left and a right; any other role takes no side.
 REQUIRED_DEVICE_SIDED_ROLES = ("gripper", "glove", "wrist")
-REQUIRED_DEVICES_MAX = 16
+REQUIRED_DEVICES_MAX = NANOPB_MAX_COUNT[_CONTROL + "SetRequiredDevices.required"]
 _REQUIRED_DEVICE_RE = re.compile(
     r"(?P<role>[a-z_]+)(?::(?P<side>[a-z]+))?(?:@(?P<unit>[^\s@:]+))?")
 

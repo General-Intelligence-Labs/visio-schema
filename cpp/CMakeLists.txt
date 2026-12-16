@@ -149,6 +149,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT CMAKE_CROSSCOMPILI
 
   add_executable(visio_schema_tests
     tests/test_crc16.cc
+    tests/test_crc64.cc
     tests/test_cobs.cc
     tests/test_frame_roundtrip.cc
     tests/test_channel_registry.cc
@@ -214,6 +215,20 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT CMAKE_CROSSCOMPILI
     target_include_directories(visio_plugin_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(visio_plugin_tests PRIVATE visio_plugin_core GTest::gtest_main)
     gtest_discover_tests(visio_plugin_tests PROPERTIES TIMEOUT 30)
+
+    # The package rules and limit profiles: no WAMR, as the firmware daemon
+    # builds them. The wire library supplies nanopb and the plugin bindings.
+    add_executable(visio_plugin_package_tests
+      tests/plugin/test_package.cc
+      tests/plugin/test_profile.cc)
+    target_include_directories(visio_plugin_package_tests PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+    target_link_libraries(visio_plugin_package_tests
+      PRIVATE visio_plugin_package visio_schema GTest::gtest_main)
+    target_compile_definitions(visio_plugin_package_tests PRIVATE
+      VISIO_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../tests/golden"
+      PLUGIN_PROFILE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../python/visio_schema/plugin/sdk/limits")
+    gtest_discover_tests(visio_plugin_package_tests PROPERTIES TIMEOUT 30)
   endif()
 
   # The firmware fault contracts use Linux /proc and libc interposition.

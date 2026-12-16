@@ -16,7 +16,9 @@
  *                when no bucket is set, a plain HTTP PUT to the endpoint
  *                with no signature (receiver.py is such a receiver)
  *   transport    https; or "http-first": plain http, switching to https for
- *                good the first time plain http is refused
+ *                good the first time plain http is refused. Keeping https
+ *                is this plugin's choice: the firmware's own uploader tries
+ *                plain http again on every new attempt
  *   parallel     how many files are in flight at once, 1 by default
  *
  * All of these are settings (plugin.toml).
@@ -719,7 +721,8 @@ static bool start_one(struct slot *s) {
     }
     if (s->fd < 0) {
         /* EBUSY: a recording, the device's own upload of the session or a
-         * format holds it for now (docs/plugin/recordings.md). Like any
+         * format holds it for now, or the device's storage maintenance has
+         * not finished with the part (docs/plugin/recordings.md). Like any
          * other failure here, try again at the next rescan. */
         visio_logf(VISIO_LOG_INFO, "%s: %s, later", parts[i].path, strerror(errno));
         parts[i].failed = true;

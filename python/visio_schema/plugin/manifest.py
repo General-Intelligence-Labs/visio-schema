@@ -2,11 +2,11 @@
 
 ``plugin.toml`` is the manifest as a developer writes it; ``visio-plugin`` turns
 it into the protobuf the package carries. Field rules are the ones in
-``plugin/manifest.proto``.
+``plugin/manifest.proto``, checked by the device's own implementation of them
+(the host core library's ``vph_manifest_problems``).
 """
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -15,13 +15,11 @@ try:
 except ModuleNotFoundError:  # Python 3.10
     import tomli as tomllib
 
+from visio_schema.plugin import host as hostlib
 from visio_schema.v1.plugin import manifest_pb2
 
 __all__ = ["Build", "ManifestError", "Project", "load_project", "manifest_problems"]
 
-_ID = re.compile(r"^[a-z0-9-]+(\.[a-z0-9-]+)+$")
-_SEGMENT = re.compile(r"^[a-z0-9_]+$")
-_SEMVER = re.compile(r"^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$")
 _SETTING_TYPES = {
     "string": manifest_pb2.PluginManifest.Setting.TYPE_STRING,
     "url": manifest_pb2.PluginManifest.Setting.TYPE_URL,
@@ -106,45 +104,7 @@ def _manifest(doc: dict) -> manifest_pb2.PluginManifest:
 
 def manifest_problems(m: manifest_pb2.PluginManifest) -> list[str]:
     """Every rule ``m`` breaks, as sentences; empty when it is valid."""
-    p: list[str] = []
-    if not (_ID.match(m.id) and len(m.id) <= 64):
-        p.append(f"id {m.id!r}: reverse-DNS, lowercase, at most 64 characters "
-                 "(e.g. com.example.motion)")
-    if not m.name or len(m.name) > 64:
-        p.append("name: 1 to 64 characters")
-    if not _SEMVER.match(m.version):
-        p.append(f"version {m.version!r}: a semantic version, e.g. 1.0.0")
-    if len(m.author) > 64:
-        p.append("author: at most 64 characters")
-    if len(m.description) > 512:
-        p.append("description: at most 512 characters")
-    if m.resources.memory_kb == 0:
-        p.append("resources.memory_kb: say how much memory the plugin may grow to")
-    for sub in m.subscribe:
-        if not sub.topic:
-            p.append("subscribe: an empty topic")
-    names = set()
-    for out in m.outputs:
-        segs = out.topic.split("/")
-        if len(out.topic) > 64 or not all(s == "*" or _SEGMENT.match(s) for s in segs):
-            p.append(f"output {out.topic!r}: segments of [a-z0-9_] or '*', at most 64 characters")
-        if not out.schema_name:
-            p.append(f"output {out.topic!r}: no schema_name")
-        if out.topic in names:
-            p.append(f"output {out.topic!r}: listed twice")
-        names.add(out.topic)
-    keys = set()
-    for s in m.settings:
-        if not (_SEGMENT.match(s.key) and len(s.key) <= 32):
-            p.append(f"setting {s.key!r}: [a-z0-9_], at most 32 characters")
-        if len(s.label) > 64:
-            p.append(f"setting {s.key!r}: label at most 64 characters")
-        if len(s.description) > 256:
-            p.append(f"setting {s.key!r}: description at most 256 characters")
-        if s.key in keys:
-            p.append(f"setting {s.key!r}: listed twice")
-        keys.add(s.key)
-    return p
+    return hostlib.manifest_problems(m.SerializeToString(deterministic=True))
 
 
 def load_project(path: str | Path) -> Project:
@@ -163,8 +123,7 @@ def load_project(path: str | Path) -> Project:
     problems = manifest_problems(manifest)
     sounds = {}
     for name, file in doc.get("sounds", {}).items():
-        if not (_SEGMENT.match(name) and len(name) <= 32):
-            problems.append(f"sound {name!r}: [a-z0-9_], at most 32 characters")
+        problems += hostlib.sound_name_problems(name)
         sounds[name] = root / file
     b = doc.get("build", {})
     build = Build(

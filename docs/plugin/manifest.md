@@ -49,6 +49,11 @@ protos = ["gate.proto"]
 
 ## The manifest
 
+A length in characters counts Unicode code points, not bytes: a name of 64
+Chinese characters fits as one of 64 Latin ones does. Text must be UTF-8.
+(Setting keys and values are still counted in bytes against
+`max_config_bytes`, which sizes what the device stores.)
+
 | Key | Rules | Means |
 |---|---|---|
 | `id` | reverse-DNS: two or more labels of `[a-z0-9-]` joined by `.`, at most 64 characters | Packages with the same id are versions of one plugin: replacing one keeps its `/data` and settings |

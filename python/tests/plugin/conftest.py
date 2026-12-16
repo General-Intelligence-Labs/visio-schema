@@ -16,6 +16,7 @@ from visio_schema.plugin import host as hostlib
 from visio_schema.plugin import toolchain
 from visio_schema.plugin.build import compile_plugin
 from visio_schema.plugin.manifest import load_project
+from visio_schema.plugin.profiles import Profile, load_profiles
 
 
 def _missing(why: str) -> None:
@@ -30,6 +31,12 @@ def host_lib() -> None:
         hostlib.library()
     except hostlib.HostLibraryError as e:
         _missing(f"the plugin host core is not built (`make plugin-host`): {e}")
+
+
+@pytest.fixture(scope="session")
+def ego(host_lib) -> Profile:
+    """The rv1106-ego profile; parsing a profile needs the host core."""
+    return load_profiles(["rv1106-ego"])[0]
 
 
 @pytest.fixture(scope="session")

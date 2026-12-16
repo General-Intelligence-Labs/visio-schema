@@ -24,7 +24,6 @@ import os
 import shutil
 import stat
 import tempfile
-import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -55,10 +54,7 @@ _FIRST_TOPIC_HANDLE = 1000
 
 def core_limits(profile: Profile) -> dict:
     """The host core's limits for a board of ``profile``."""
-    limits = dict(profile.runtime)
-    limits["max_http_in_flight"] = profile.limits.max_http_in_flight
-    limits["max_output_topics"] = profile.limits.max_output_topics
-    return limits
+    return dict(profile.runtime)
 
 
 def topic_matches(pattern: str, topic: str) -> bool:
@@ -75,58 +71,6 @@ def topic_matches(pattern: str, topic: str) -> bool:
         return (p[i] == "*" or p[i] == t[j]) and match(i + 1, j + 1)
 
     return match(0, 0)
-
-
-# ---- digests the emulated HTTP stack returns in HttpDone -------------------------
-
-def _reflected_table(poly: int, width: int) -> list[int]:
-    table = []
-    for i in range(256):
-        c = i
-        for _ in range(8):
-            c = (c >> 1) ^ poly if c & 1 else c >> 1
-        table.append(c & ((1 << width) - 1))
-    return table
-
-
-_CRC32C = _reflected_table(0x82F63B78, 32)
-_CRC64 = _reflected_table(0xC96C5795D7870F42, 64)
-
-
-class _Crc:
-    def __init__(self, table: list[int], width: int) -> None:
-        self.table, self.width, self.mask = table, width, (1 << width) - 1
-        self.crc = self.mask
-
-    def update(self, data: bytes) -> None:
-        crc, table = self.crc, self.table
-        for b in data:
-            crc = table[(crc ^ b) & 0xFF] ^ (crc >> 8)
-        self.crc = crc
-
-    def digest(self) -> bytes:
-        return ((self.crc ^ self.mask) & self.mask).to_bytes(self.width // 8, "big")
-
-
-class _Crc32:
-    def __init__(self) -> None:
-        self.crc = 0
-
-    def update(self, data: bytes) -> None:
-        self.crc = zlib.crc32(data, self.crc)
-
-    def digest(self) -> bytes:
-        return self.crc.to_bytes(4, "big")
-
-
-def _digester(algorithm: int):
-    return {
-        abi_pb2.DIGEST_SHA256: lambda: hashlib.sha256(),
-        abi_pb2.DIGEST_MD5: lambda: hashlib.md5(),
-        abi_pb2.DIGEST_CRC32: _Crc32,
-        abi_pb2.DIGEST_CRC32C: lambda: _Crc(_CRC32C, 32),
-        abi_pb2.DIGEST_CRC64_ECMA: lambda: _Crc(_CRC64, 64),
-    }[algorithm]()
 
 
 # ---- what the emulated device does and records -------------------------------------
@@ -369,7 +313,7 @@ class Runner:
 
     def http(self, request_id: int, raw: bytes, segment_fds: list[int]) -> int:
         req = abi_pb2.HttpRequest.FromString(raw)
-        digests = [_digester(a) for a in req.body_digests]
+        digests = [hostlib.Digest(a) for a in req.body_digests]
         whole = hashlib.sha256()
         kept = bytearray()
         size = 0
