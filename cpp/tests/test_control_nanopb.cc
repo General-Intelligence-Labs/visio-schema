@@ -278,6 +278,8 @@ TEST(ControlNanopb, IngestDestinationHintRoundTrips) {
   st.ingest_api_supported = true;
   st.anti_flicker = visio_schema_v1_control_DeviceState_AntiFlicker_ANTI_FLICKER_50HZ;
   st.anti_flicker_pending = true;
+  st.has_max_exposure_us = true;
+  st.max_exposure_us = 4000;
   st.snapshot_supported = true;
   const std::string state =
       Encode(visio_schema_v1_control_DeviceState_fields, st);
@@ -289,6 +291,8 @@ TEST(ControlNanopb, IngestDestinationHintRoundTrips) {
   EXPECT_TRUE(echoed.ingest_api_supported);
   EXPECT_EQ(echoed.anti_flicker, st.anti_flicker);
   EXPECT_TRUE(echoed.anti_flicker_pending);
+  EXPECT_TRUE(echoed.has_max_exposure_us);
+  EXPECT_EQ(echoed.max_exposure_us, 4000u);
   EXPECT_TRUE(echoed.snapshot_supported);
 }
 

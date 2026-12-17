@@ -71,6 +71,7 @@ REQUIRED_COMMAND_BODIES = frozenset(
         "ingest_open_credentials",
         "ingest_check_receipt",
         "set_max_recording_duration",
+        "set_max_exposure",
     }
 )
 
@@ -90,6 +91,7 @@ def test_camera_and_ingest_wire_numbers_coexist():
             "ingest_sign": 49, "ingest_open_credentials": 50,
             "ingest_check_receipt": 51,
             "set_max_recording_duration": 52, "set_capture_preset": 55,
+            "set_max_exposure": 59,
         },
         command_result_pb2.CommandResult: {
             "snapshot": 14, "ingest_signature": 15, "ingest_credentials": 16,
@@ -102,6 +104,7 @@ def test_camera_and_ingest_wire_numbers_coexist():
             "capture_settings": 50,
             "supported_video_modes": 51, "capture_state": 52,
             "notices": 58, "camera_sensors": 59,
+            "max_exposure_us": 61,
         },
     }
     for message, fields in expected.items():
@@ -323,6 +326,18 @@ def test_proto_command_schema_present():
     assert state.ANTI_FLICKER_UNKNOWN == 4
     assert state.DESCRIPTOR.fields_by_name["anti_flicker"].number == 42
     assert state.DESCRIPTOR.fields_by_name["anti_flicker_pending"].number == 43
+
+    # ── max exposure ──
+    # Presence on the cap for notice_volume's reason: absence means "cannot run
+    # it or pre-cap firmware", while 0 is a legal value (no cap) as well as the
+    # proto3 default. The value is microseconds, which device and app both
+    # hardcode.
+    cap = command_pb2.SetMaxExposure
+    assert body_to_type["set_max_exposure"] == cap.DESCRIPTOR.name
+    assert command_pb2.Command.DESCRIPTOR.fields_by_name["set_max_exposure"].number == 59
+    assert cap.DESCRIPTOR.fields_by_name["max_exposure_us"].number == 1
+    mexp = state.DESCRIPTOR.fields_by_name["max_exposure_us"]
+    assert mexp.has_presence and mexp.number == 61
 
     # notice_volume carries explicit presence: absence means "no speaker or
     # pre-volume firmware" and hides the app control, which a plain uint32

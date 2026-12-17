@@ -6,6 +6,21 @@ bump the MINOR version.
 
 ## Unreleased
 
+### SetMaxExposure — a per-unit cap on exposure time
+
+`Command.set_max_exposure` (tag 59) caps every camera's exposure at
+`max_exposure_us` microseconds (0 = no cap, else 100–1 000 000), so fast motion
+stays sharp; past the cap the AE raises gain instead, so a dim scene gets
+noisier and then darker. Persisted device-side and applied live.
+`DeviceState.max_exposure_us` (field 61, explicit presence) reports the cap in
+force; its absence means the device cannot run the setting or predates it.
+
+The cap and `SetAntiFlicker` are mutually exclusive, enforced by the device:
+the last one set wins. A non-zero cap switches anti-flicker OFF, and
+`SetAntiFlicker` 50/60 Hz removes the cap. The two share one camera apply, so
+`anti_flicker_pending` (field 43) now covers a pending cap too. Additive; no
+existing field changes meaning.
+
 ### Fan speed telemetry
 
 Add optional `SystemHealth.fan_rpm` telemetry. A present zero is a valid

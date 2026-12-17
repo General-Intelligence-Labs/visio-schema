@@ -497,9 +497,24 @@ message DeviceState {
     ANTI_FLICKER_UNKNOWN     = 4; // failed apply and restore; retry is available
   }
   AntiFlicker anti_flicker = 42;
-  // A persisted SetAntiFlicker request is waiting for the camera thread.
-  // anti_flicker reports the last completed apply, including a failed restore.
+  // A persisted SetAntiFlicker or SetMaxExposure request is waiting for the
+  // camera thread: the two settings share one exposure apply, so this one flag
+  // covers both. anti_flicker and max_exposure_us report the last completed
+  // apply, including a failed restore.
   bool anti_flicker_pending = 43;
+
+  // ── max exposure ──
+  // The exposure cap (SetMaxExposure) as the cameras run it, in microseconds;
+  // 0 = no cap. Like anti_flicker, a command's echo reports the last completed
+  // apply and anti_flicker_pending stays true until the camera thread
+  // finishes the request. A failed apply puts the cameras back on their tuned
+  // exposure and reports 0. When that restore fails too, anti_flicker reports
+  // UNKNOWN: the two settings share one exposure, and that value covers both.
+  //
+  // `optional` for notice_volume's reason: absence covers both "this device
+  // cannot run the setting" and "this firmware predates it", and 0 is a legal
+  // value as well as the proto3 default.
+  optional uint32 max_exposure_us = 61;
 
   // ── notice volume ──
   // Voice-notice loudness, 0-100 (SetNoticeVolume; 0 = muted).
