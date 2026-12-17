@@ -60,7 +60,7 @@ class ManifestEntry:
 
     name: str
     size: int
-    md5: str
+    md5: str = ""
     crc64nvme: str | None = None
 
 

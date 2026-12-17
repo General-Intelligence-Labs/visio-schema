@@ -30,6 +30,7 @@ agreement, not correctness; python/tests/test_ingest.py checks the reference
 against the spec's own construction with independent stdlib code.
 """
 
+import dataclasses
 import sys
 from pathlib import Path
 
@@ -78,6 +79,13 @@ NVME_MANIFEST = (
         "rosUhgp5mIg=",
     ),
 )
+CRC_ONLY_MANIFEST = (dataclasses.replace(NVME_MANIFEST[0], md5=""),)
+# An upgrade changes the proofs for new uploads, not those already on card.
+UPGRADE_MANIFEST = (
+    dataclasses.replace(CRC_ONLY_MANIFEST[0], name="ego_0002.mcap"),
+    dataclasses.replace(NVME_MANIFEST[0], name="ego_0001.mcap", crc64nvme=None),
+    NVME_MANIFEST[0],
+)
 QUERY = {"since": "2026", "limit": "10"}
 
 
@@ -97,6 +105,24 @@ def _request(path: str, query: str, body: bytes) -> list[tuple[str, bytes]]:
         ("string_to_sign", t(signing.request_string_to_sign(body_sha256=body_sha, **req))),
         ("signature", t(sig)),
         ("authorization", t(signing.authorization_header(KEY_ID, sig))),
+    ]
+
+
+def _receipt_vectors(
+    prefix: str, parts: tuple[signing.ManifestEntry, ...]
+) -> list[tuple[str, bytes]]:
+    digest = signing.content_digest(parts)
+    receipt = signing.session_receipt(
+        SECRET,
+        device_id=DEVICE_ID,
+        upload_id=UPLOAD_ID,
+        session_key=SESSION_KEY,
+        content_digest=digest,
+    )
+    return [
+        (f"{prefix}_digest.parts", signing.manifest_lines(parts).encode()),
+        (f"{prefix}_digest.value", digest.encode()),
+        (f"{prefix}_receipt.value", receipt.encode()),
     ]
 
 
@@ -126,20 +152,7 @@ def vectors() -> list[tuple[str, bytes]]:
         ),
         ("digest.parts", t(signing.manifest_lines(MANIFEST))),
         ("digest.value", t(digest)),
-        ("nvme_digest.parts", t(signing.manifest_lines(NVME_MANIFEST))),
-        ("nvme_digest.value", t(signing.content_digest(NVME_MANIFEST))),
-        (
-            "nvme_receipt.value",
-            t(
-                signing.session_receipt(
-                    SECRET,
-                    device_id=DEVICE_ID,
-                    upload_id=UPLOAD_ID,
-                    session_key=SESSION_KEY,
-                    content_digest=signing.content_digest(NVME_MANIFEST),
-                )
-            ),
-        ),
+        *_receipt_vectors("nvme", NVME_MANIFEST),
         ("receipt.upload_id", t(UPLOAD_ID)),
         ("receipt.session_key", t(SESSION_KEY)),
         (
@@ -173,6 +186,8 @@ def vectors() -> list[tuple[str, bytes]]:
         ("legacy.device_id", t(DEVICE_ID)),
         ("legacy.session_name", t(SESSION_NAME)),
         ("legacy.session_key", t(signing.legacy_session_key(DEVICE_ID, SESSION_NAME))),
+        *_receipt_vectors("crc_only", CRC_ONLY_MANIFEST),
+        *_receipt_vectors("upgrade", UPGRADE_MANIFEST),
     ]
 
 
