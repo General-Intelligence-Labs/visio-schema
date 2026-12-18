@@ -1,9 +1,9 @@
-# R2 Ingest: CRC-64/NVME and firmware upgrades
+# R2 Ingest: CRC-64/NVME and compatible receipts
 
 This addendum to [Ingest API](ingest-api.md) §§2.1, 4.4 and 4.5 extends
-`visio-ingest/1` for Cloudflare R2. Deploy support in the service and its
-delivery pipeline before upgrading clients. Other stores keep their existing
-rules. No new request, endpoint or signature algorithm is needed.
+`visio-ingest/1` for Cloudflare R2. Services must accept CRC-only declarations
+before clients send them. Other stores keep their existing rules. No new
+request, endpoint or signature algorithm is needed.
 
 ## File declarations
 
@@ -28,8 +28,8 @@ bytes. For example, these fields of a commit describe the nine ASCII bytes
 Check each file independently. An old MD5-only file follows §4.5. For
 either CRC-only or MD5 plus CRC, verify size and the native full-object
 CRC-64/NVME. Never infer the checksum from user metadata or a multipart
-ETag. For a single PUT without a native checksum, stream the stored bytes
-to verify size and CRC; reuse the read of `session.json`. If verification
+ETag. For a single PUT without a native checksum, verify size and CRC
+against the stored bytes. This also applies to `session.json`. If verification
 cannot finish in the response budget, return `pending`. A verified
 difference is a mismatch. Never sign for a file on size alone.
 
@@ -48,12 +48,12 @@ The resulting `content_digest` is
 Verify `session.json` before signing but keep it out of the recording
 digest. Never insert an MD5 learned by the service into a CRC-only line.
 
-An upgrade can happen between files of one recording. Keep its session key
-and all valid earlier proofs, including MD5-only and MD5 plus CRC. Send
-previously queued files using the new format regardless of recording date.
-Resume an unfinished upload against its original source and destination;
-verify the completed object before declaring it. If all files have landed,
-retry the commit with the saved proofs. A valid signed receipt stays valid.
+One `session_key` may cover MD5-only, MD5 plus CRC and CRC-only files.
+Keep each verified declaration intact. New declarations use CRC-only
+regardless of recording date. A resumed upload must use the original content
+and destination. Verify the completed object before declaring it. Clients
+may repeat a commit with the same proofs without uploading the files again.
+Existing signed receipts remain valid.
 
 For a repeat commit compare the complete file set, sizes and available
 proofs, including the metadata file. A changed checksum is a conflict.

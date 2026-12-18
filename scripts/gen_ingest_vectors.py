@@ -80,7 +80,7 @@ NVME_MANIFEST = (
     ),
 )
 CRC_ONLY_MANIFEST = (dataclasses.replace(NVME_MANIFEST[0], md5=""),)
-# An upgrade changes the proofs for new uploads, not those already on card.
+# Mixed declarations retain the original checksum fields for each file.
 UPGRADE_MANIFEST = (
     dataclasses.replace(CRC_ONLY_MANIFEST[0], name="ego_0002.mcap"),
     dataclasses.replace(NVME_MANIFEST[0], name="ego_0001.mcap", crc64nvme=None),

@@ -179,7 +179,7 @@ def test_manifest_binds_nvme() -> None:
 
 
 def test_crc_only_receipt_omits_md5() -> None:
-    # Same bytes as the dual-checksum example, uploaded by new firmware.
+    # The same bytes yield a different digest when the MD5 field is empty.
     spec = (_golden.REPO / "docs/protocol/ingest-api-r2.md").read_text()
     example = json.loads(spec.split("```json\n", 1)[1].split("```", 1)[0])
     (part,) = example["parts"]
@@ -210,7 +210,7 @@ def test_crc_only_receipt_omits_md5() -> None:
     ],
 )
 def test_r2_receipt_vectors(prefix: str, lines: str) -> None:
-    # An upgrade can leave both kinds of old proof beside a new part.
+    # A single receipt can bind all three checksum formats.
     digest = hashlib.sha256(lines.encode()).hexdigest()
     session_key = text("receipt.session_key")
     payload = "\n".join(["VISIO-COMMIT", DEVICE_ID, text("receipt.upload_id"), session_key, digest])
