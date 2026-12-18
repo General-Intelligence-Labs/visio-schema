@@ -509,6 +509,9 @@ message DeviceState {
   optional uint32 notice_volume = 34;
   // Cached voice language and installed versions; travels with GetState.
   NoticeState notices = 58;
+  // Presence advertises USB glove zero support. Default true; false reuses a
+  // valid zero after the first successful capture of the current binding.
+  optional bool glove_zero_before_each_capture = 61;
 
   // ── recording encryption ──
   // Fingerprint of the key this unit encrypts recordings under: 16 lowercase

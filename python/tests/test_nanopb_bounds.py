@@ -34,6 +34,8 @@ def test_it_holds_the_bounds_clients_rely_on():
     assert nanopb_bounds.NANOPB_MAX_SIZE["visio_schema.v1.control.PluginCommand.data"] == 4096
     assert nanopb_bounds.NANOPB_MAX_COUNT["visio_schema.v1.control.PluginSettings.entries"] == 8
     assert nanopb_bounds.NANOPB_MAX_SIZE["visio_schema.v1.control.SetStorage.sealed"] == 384
+    key = "visio_schema.v1.calibration.TactileLayout.Zero.means"
+    assert nanopb_bounds.NANOPB_MAX_COUNT[key] == 1024
 
 
 def test_a_line_may_carry_both_bounds():

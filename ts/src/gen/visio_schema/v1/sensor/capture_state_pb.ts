@@ -10,7 +10,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file visio_schema/v1/sensor/capture_state.proto.
  */
 export const file_visio_schema_v1_sensor_capture_state: GenFile = /*@__PURE__*/
-  fileDesc("Cip2aXNpb19zY2hlbWEvdjEvc2Vuc29yL2NhcHR1cmVfc3RhdGUucHJvdG8SFnZpc2lvX3NjaGVtYS52MS5zZW5zb3Ii9QcKDENhcHR1cmVTdGF0ZRIYChBhdHRhY2hlZF9tZW1iZXJzGAggAygJEhQKDHJvc3Rlcl9yZWFkeRgJIAEoCBIgChhmcm96ZW5fcm9zdGVyX2dlbmVyYXRpb24YCiABKAQSGQoRcm9zdGVyX2dlbmVyYXRpb24YASABKAQSEgoKY2FwdHVyZV9pZBgCIAEoCRJFCgtkZXN0aW5hdGlvbhgDIAEoDjIwLnZpc2lvX3NjaGVtYS52MS5zZW5zb3IuQ2FwdHVyZVN0YXRlLkRlc3RpbmF0aW9uEjkKBXN0YXRlGAQgASgOMioudmlzaW9fc2NoZW1hLnYxLnNlbnNvci5DYXB0dXJlU3RhdGUuU3RhdGUSEwoLc3RvcF9yZWFzb24YBSABKAkSFgoOZnJvemVuX21lbWJlcnMYBiADKAkSFwoPY2hhbmdlZF9tZW1iZXJzGAcgAygJEksKDHJlcXVpcmVtZW50cxgLIAMoCzI1LnZpc2lvX3NjaGVtYS52MS5zZW5zb3IuQ2FwdHVyZVN0YXRlLlJlcXVpcmVtZW50U3RhdGUSGAoQcmVxdWlyZW1lbnRzX21ldBgMIAEoCBI8CgdtZW1iZXJzGA0gAygLMisudmlzaW9fc2NoZW1hLnYxLnNlbnNvci5DYXB0dXJlU3RhdGUuTWVtYmVyGoECChBSZXF1aXJlbWVudFN0YXRlEgwKBHJvbGUYASABKAkSDAoEc2lkZRgCIAEoCRIMCgR1bml0GAMgASgJEkoKBXN0YXRlGAQgASgOMjsudmlzaW9fc2NoZW1hLnYxLnNlbnNvci5DYXB0dXJlU3RhdGUuUmVxdWlyZW1lbnRTdGF0ZS5TdGF0ZRIOCgZtZW1iZXIYBSABKAkSDgoGZGV0YWlsGAYgASgJIlcKBVN0YXRlEhUKEVNUQVRFX1VOU1BFQ0lGSUVEEAASDwoLU1RBVEVfUkVBRFkQARIRCg1TVEFURV9NSVNTSU5HEAISEwoPU1RBVEVfTk9UX1JFQURZEAMaXwoGTWVtYmVyEgwKBHJvbGUYASABKAkSDAoEc2lkZRgCIAEoCRIMCgR1bml0GAMgASgJEgwKBG5hbWUYBCABKAkSDQoFcmVhZHkYBSABKAgSDgoGZGV0YWlsGAYgASgJIlQKBVN0YXRlEg4KClNUQVRFX0lETEUQABITCg9TVEFURV9SRUNPUkRJTkcQARIRCg1TVEFURV9TVE9QUEVEEAISEwoPU1RBVEVfUFJFUEFSSU5HEAMiPAoLRGVzdGluYXRpb24SFgoSREVTVElOQVRJT05fREVWSUNFEAASFQoRREVTVElOQVRJT05fUEhPTkUQAWIGcHJvdG8z");
+  fileDesc("Cip2aXNpb19zY2hlbWEvdjEvc2Vuc29yL2NhcHR1cmVfc3RhdGUucHJvdG8SFnZpc2lvX3NjaGVtYS52MS5zZW5zb3IiuAoKDENhcHR1cmVTdGF0ZRIYChBhdHRhY2hlZF9tZW1iZXJzGAggAygJEhQKDHJvc3Rlcl9yZWFkeRgJIAEoCBIgChhmcm96ZW5fcm9zdGVyX2dlbmVyYXRpb24YCiABKAQSGQoRcm9zdGVyX2dlbmVyYXRpb24YASABKAQSEgoKY2FwdHVyZV9pZBgCIAEoCRJFCgtkZXN0aW5hdGlvbhgDIAEoDjIwLnZpc2lvX3NjaGVtYS52MS5zZW5zb3IuQ2FwdHVyZVN0YXRlLkRlc3RpbmF0aW9uEjkKBXN0YXRlGAQgASgOMioudmlzaW9fc2NoZW1hLnYxLnNlbnNvci5DYXB0dXJlU3RhdGUuU3RhdGUSEwoLc3RvcF9yZWFzb24YBSABKAkSFgoOZnJvemVuX21lbWJlcnMYBiADKAkSFwoPY2hhbmdlZF9tZW1iZXJzGAcgAygJEksKDHJlcXVpcmVtZW50cxgLIAMoCzI1LnZpc2lvX3NjaGVtYS52MS5zZW5zb3IuQ2FwdHVyZVN0YXRlLlJlcXVpcmVtZW50U3RhdGUSGAoQcmVxdWlyZW1lbnRzX21ldBgMIAEoCBI8CgdtZW1iZXJzGA0gAygLMisudmlzaW9fc2NoZW1hLnYxLnNlbnNvci5DYXB0dXJlU3RhdGUuTWVtYmVyElAKEXByZXBhcmF0aW9uX3BoYXNlGA4gASgOMjUudmlzaW9fc2NoZW1hLnYxLnNlbnNvci5DYXB0dXJlU3RhdGUuUHJlcGFyYXRpb25QaGFzZRIcChR6ZXJvX3dpbmRvd19zdGFydF9ucxgPIAEoAxIaChJ6ZXJvX3dpbmRvd19lbmRfbnMYECABKAMSFwoPZm9ybWFsX3N0YXJ0X25zGBEgASgDGoECChBSZXF1aXJlbWVudFN0YXRlEgwKBHJvbGUYASABKAkSDAoEc2lkZRgCIAEoCRIMCgR1bml0GAMgASgJEkoKBXN0YXRlGAQgASgOMjsudmlzaW9fc2NoZW1hLnYxLnNlbnNvci5DYXB0dXJlU3RhdGUuUmVxdWlyZW1lbnRTdGF0ZS5TdGF0ZRIOCgZtZW1iZXIYBSABKAkSDgoGZGV0YWlsGAYgASgJIlcKBVN0YXRlEhUKEVNUQVRFX1VOU1BFQ0lGSUVEEAASDwoLU1RBVEVfUkVBRFkQARIRCg1TVEFURV9NSVNTSU5HEAISEwoPU1RBVEVfTk9UX1JFQURZEAMaXwoGTWVtYmVyEgwKBHJvbGUYASABKAkSDAoEc2lkZRgCIAEoCRIMCgR1bml0GAMgASgJEgwKBG5hbWUYBCABKAkSDQoFcmVhZHkYBSABKAgSDgoGZGV0YWlsGAYgASgJIlQKBVN0YXRlEg4KClNUQVRFX0lETEUQABITCg9TVEFURV9SRUNPUkRJTkcQARIRCg1TVEFURV9TVE9QUEVEEAISEwoPU1RBVEVfUFJFUEFSSU5HEAMiPAoLRGVzdGluYXRpb24SFgoSREVTVElOQVRJT05fREVWSUNFEAASFQoRREVTVElOQVRJT05fUEhPTkUQASKbAQoQUHJlcGFyYXRpb25QaGFzZRIaChZQUkVQQVJBVElPTl9QSEFTRV9OT05FEAASIwofUFJFUEFSQVRJT05fUEhBU0VfR0xPVkVfUE9TVFVSRRABEiQKIFBSRVBBUkFUSU9OX1BIQVNFX0dMT1ZFX1NBTVBMSU5HEAISIAocUFJFUEFSQVRJT05fUEhBU0VfR0xPVkVfRE9ORRADYgZwcm90bzM");
 
 /**
  * Head-authoritative capture lifecycle for both SD and phone destinations.
@@ -92,6 +92,34 @@ export type CaptureState = Message<"visio_schema.v1.sensor.CaptureState"> & {
    * @generated from field: repeated visio_schema.v1.sensor.CaptureState.Member members = 13;
    */
   members: CaptureState_Member[];
+
+  /**
+   * @generated from field: visio_schema.v1.sensor.CaptureState.PreparationPhase preparation_phase = 14;
+   */
+  preparationPhase: CaptureState_PreparationPhase;
+
+  /**
+   * Head CLOCK_MONOTONIC nanoseconds, independent of wire header remapping.
+   * Both gloves use the same half-open five-second sampling window. Zero
+   * means the countdown has not started (or this capture needs no new zero).
+   *
+   * @generated from field: int64 zero_window_start_ns = 15;
+   */
+  zeroWindowStartNs: bigint;
+
+  /**
+   * @generated from field: int64 zero_window_end_ns = 16;
+   */
+  zeroWindowEndNs: bigint;
+
+  /**
+   * Authoritative formal capture boundary, after preparation. Phone files
+   * may contain earlier preparation data. Baselines precede this marker.
+   * Zero until a successful start. A failed preparation uses stop_reason.
+   *
+   * @generated from field: int64 formal_start_ns = 17;
+   */
+  formalStartNs: bigint;
 };
 
 /**
@@ -294,4 +322,35 @@ export enum CaptureState_Destination {
  */
 export const CaptureState_DestinationSchema: GenEnum<CaptureState_Destination> = /*@__PURE__*/
   enumDesc(file_visio_schema_v1_sensor_capture_state, 0, 1);
+
+/**
+ * @generated from enum visio_schema.v1.sensor.CaptureState.PreparationPhase
+ */
+export enum CaptureState_PreparationPhase {
+  /**
+   * @generated from enum value: PREPARATION_PHASE_NONE = 0;
+   */
+  NONE = 0,
+
+  /**
+   * @generated from enum value: PREPARATION_PHASE_GLOVE_POSTURE = 1;
+   */
+  GLOVE_POSTURE = 1,
+
+  /**
+   * @generated from enum value: PREPARATION_PHASE_GLOVE_SAMPLING = 2;
+   */
+  GLOVE_SAMPLING = 2,
+
+  /**
+   * @generated from enum value: PREPARATION_PHASE_GLOVE_DONE = 3;
+   */
+  GLOVE_DONE = 3,
+}
+
+/**
+ * Describes the enum visio_schema.v1.sensor.CaptureState.PreparationPhase.
+ */
+export const CaptureState_PreparationPhaseSchema: GenEnum<CaptureState_PreparationPhase> = /*@__PURE__*/
+  enumDesc(file_visio_schema_v1_sensor_capture_state, 0, 2);
 
