@@ -6,7 +6,7 @@ from _helpers import FRAME_DT, T0, indexed_frames
 from mcap.writer import IndexType, Writer
 
 from visio_schema import make_channel, message_class
-from visio_schema.reader import HevcDecoder, Session, is_keyframe
+from visio_schema.reader import HevcDecoder, RecordingReadError, Session, is_keyframe
 
 CAM = "/ego/camera/1"
 
@@ -56,7 +56,7 @@ def test_duplicate_seams_are_deduplicated_and_conflicts_rejected(rec):
         [CAM], start_ns=T0, end_ns=T0 + 10 * FRAME_DT))) == 2
     b._rows[-5] = (*b._rows[-5][:3], b._rows[-5][3] + b"\x98\x06\x01")
     session = Session([a.path, b.write()])
-    with pytest.raises(ValueError, match="conflicting keyframes"):
+    with pytest.raises(RecordingReadError, match="conflicting keyframes"):
         list(session.keyframe_records(
             [CAM], start_ns=T0, end_ns=T0 + 10 * FRAME_DT))
 
@@ -85,7 +85,7 @@ def test_no_chunk_index_refused_before_message_read(rec):
 def test_unsupported_codec_never_falls_back_to_full_decode(rec):
     path = rec().add_camera(CAM, indexed_frames(2), fmt="av1").write()
     session = Session.open(path, require_index=True)
-    with pytest.raises(ValueError, match="unsupported sparse video codec"):
+    with pytest.raises(RecordingReadError, match="unsupported sparse video codec"):
         list(session.keyframe_records(
             [CAM], start_ns=T0, end_ns=T0 + 10 * FRAME_DT))
 
@@ -93,7 +93,7 @@ def test_unsupported_codec_never_falls_back_to_full_decode(rec):
 def test_missing_summary_refused_at_open(rec):
     path = rec().add_camera(CAM, indexed_frames(2)).write()
     path.write_bytes(path.read_bytes()[:-30])
-    with pytest.raises(ValueError, match="no MCAP summary"):
+    with pytest.raises(RecordingReadError, match="no MCAP summary"):
         Session.open(path, require_index=True)
 
 

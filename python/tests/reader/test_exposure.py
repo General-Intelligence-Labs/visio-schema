@@ -18,7 +18,7 @@ import numpy as np
 import pytest
 from _helpers import CAM_K, FRAME_DT, T0, RecBuilder, indexed_frames
 
-from visio_schema.reader import Frame, FrameExposure, ReadoutDirection, Session
+from visio_schema.reader import Frame, FrameExposure, ReadoutDirection, RecordingReadError, Session
 
 CAM0 = "/ego/camera/0"
 IMU = "/ego/imu/0/raw"
@@ -87,7 +87,7 @@ def test_rolling_shutter_row_midpoints_follow_readout_order(
 def test_line_delay_without_direction_is_rejected_loudly(tmp_path):
     """A skew with no direction cannot be placed; refused at read, not at first use."""
     path = _rec(tmp_path, n=2, line_delay_ns=24_510, direction=0)
-    with pytest.raises(ValueError, match="no readout direction"):
+    with pytest.raises(RecordingReadError, match="no readout direction"):
         _frames(path)
 
 
@@ -170,13 +170,13 @@ def test_readout_geometry_is_not_blended(tmp_path):
 def test_zero_exposure_is_rejected_loudly(tmp_path):
     """The contract forbids 0: it is a producer bug, never a real exposure."""
     path = _rec(tmp_path, n=3, exposures_us=[4000, 0, 4000])
-    with pytest.raises(ValueError, match="exposure_us == 0"):
+    with pytest.raises(RecordingReadError, match="exposure_us == 0"):
         _frames(path)
 
 
 def test_unknown_readout_direction_is_rejected_loudly(tmp_path):
     path = _rec(tmp_path, n=2, line_delay_ns=24_510, direction=7)
-    with pytest.raises(ValueError, match="readout_direction 7"):
+    with pytest.raises(RecordingReadError, match="readout_direction 7"):
         _frames(path)
 
 

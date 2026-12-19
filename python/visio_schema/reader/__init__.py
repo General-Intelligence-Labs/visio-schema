@@ -41,6 +41,13 @@ tracks. Pass those records through ``sync`` to choose a stereo pair before
 decoding the selected access units with ``HevcDecoder``. Window queries read
 overlapping whole MCAP chunks; they never fall back to a full recording scan.
 
+``RecordingReadError`` identifies malformed recording structure, protobuf payloads
+and input-contract violations. It preserves source context and exception causes;
+ordinary I/O, missing compression/decoder dependencies and resource failures remain
+technical exceptions. Container reads are length-bounded before field allocation.
+Existing tail-truncated prefix recovery is unchanged; this is not a skip-corruption
+policy or a full-file integrity audit.
+
 Needs the ``[reader]`` extra (numpy, scipy) plus the base ``av`` and ``mcap``.
 """
 
@@ -107,6 +114,7 @@ from .domain import (
     TopicInfo,
     make_T,
 )
+from .errors import RecordingReadError
 from .interp import blend, interpolator, slerp_xyzw
 from .ops import ResampleMode, prefetch, sync
 from .rows import cpu_video_decoders, elements, resolve_message_class
@@ -165,6 +173,7 @@ __all__ = [
     "Pose",
     "ReadoutDirection",
     "Record",
+    "RecordingReadError",
     "ResampleMode",
     "SampleMethod",
     "Sampled",

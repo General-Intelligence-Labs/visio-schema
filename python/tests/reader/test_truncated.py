@@ -33,7 +33,7 @@ from mcap.records import Footer
 from mcap.stream_reader import MAGIC_SIZE, StreamReader
 
 from visio_schema.mcap.crypto import MCAP_MAGIC
-from visio_schema.reader import Session
+from visio_schema.reader import RecordingReadError, Session
 
 N = 8
 LOGGER = "visio_schema.reader.session"
@@ -85,7 +85,7 @@ def test_garbage_tail_matches_production_signature(rec, caplog):
     """Round1's two corrupt uploads: opcode 0x5d + an absurd length prefix.
 
     Pins WHICH errors the tolerant path actually meets — the summary read trips
-    on a garbage string field, and only the linear scan reaches the 4 GiB record
+    on the invalid footer, and only the linear scan reaches the 4 GiB record
     cap that gave the production traceback its name.
     """
     junk = (bytes([0x5D])
@@ -97,8 +97,19 @@ def test_garbage_tail_matches_production_signature(rec, caplog):
         s = Session([path])
         assert len(list(s.stream())) == N
     assert s.truncated_files == [path]
-    assert "UnicodeDecodeError" in caplog.text          # at the summary gate
+    assert "unreadable MCAP summary" in caplog.text    # at the summary gate
     assert "RecordLengthLimitExceeded" in caplog.text   # in the linear scan
+
+
+def test_invalid_summary_pointer_keeps_existing_local_prefix_recovery(rec):
+    path = _camera_rec(rec)
+    data = bytearray(path.read_bytes())
+    pointer = len(data) - FOOTER_SIZE - MAGIC_SIZE + 9
+    data[pointer:pointer + 8] = (len(data) + 100).to_bytes(8, "little")
+    path.write_bytes(data)
+    session = Session([path])
+    assert session.truncated_files == [path]
+    assert len(list(session.stream())) == N
 
 
 def test_mid_chunk_cut_keeps_a_clean_prefix(rec):
@@ -318,8 +329,9 @@ def test_corruption_in_an_indexless_file_still_raises(tmp_path):
     # the error is one the TOLERANT path would have swallowed — that it escapes
     # here is the whole claim; which member of the tuple it happens to be depends
     # on where the smashed bytes land and is not the point
-    with pytest.raises(_TRUNCATION_ERRORS):
+    with pytest.raises(RecordingReadError) as error:
         Session([path])
+    assert isinstance(error.value.__cause__, _TRUNCATION_ERRORS)
 
 
 def test_missing_decompression_library_is_not_truncation(rec, monkeypatch):
@@ -349,8 +361,9 @@ def test_not_an_mcap_still_raises(tmp_path):
     """A bad HEAD magic is not truncation — the loud failure must survive."""
     bogus = tmp_path / "bogus.mcap"
     bogus.write_bytes(b"hello world, definitely not an mcap file")
-    with pytest.raises(InvalidMagic):
+    with pytest.raises(RecordingReadError) as error:
         Session([bogus])
+    assert isinstance(error.value.__cause__, InvalidMagic)
 
 
 def test_a_file_shorter_than_a_footer_is_handled(tmp_path):
