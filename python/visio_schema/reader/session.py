@@ -120,6 +120,10 @@ _PARALLEL_OVERLAP_FRAC = 0.5
 # device-resident. 5 s is ~5x the worst seam ever measured on this hardware.
 _MAX_SEAM_SLACK_NS = 5_000_000_000
 
+# Firmware IMU bundles span about one second. Allow wider bundles without
+# downloading the entire recording for a late window.
+_IMU_LOOKBACK_NS = 5_000_000_000
+
 # Extra reorder budget for `gpu=True`, and the reason it is needed at all.
 #
 # `_reorder`'s watermark follows ARRIVAL, which is sound only under its own stated
@@ -416,6 +420,7 @@ class _FileIndex:
     ) -> None:
         local = isinstance(path, Path)
         self.path = path if local else (label or "<MCAP stream>")
+        self.rotation_id: _RotationIdentity | None = None
         self.chan: dict[int, tuple[str, str]] = {}  # id -> (topic, schema_name)
         self.counts: dict[int, int] = {}
         self.start_ns: Ns | None = None
@@ -532,11 +537,50 @@ class _FileIndex:
             self.end_ns = (msg.log_time if self.end_ns is None
                            else max(self.end_ns, msg.log_time))
 
+    @property
+    def key(self) -> str:
+        return Path(self.path).name
+
+    @property
+    def current_frame_info(self) -> bool:
+        return _frame_info_is_current(self)
+
     def topics(self) -> list[tuple[str, str, int]]:
         return [(t, s, self.counts.get(cid, 0)) for cid, (t, s) in self.chan.items()]
 
 
+def _seam_overlap(ia, ib) -> Ns | None:
+    """Return seam slack, or None for apparently parallel streams."""
+    if None in (ia.end_ns, ia.start_ns, ib.end_ns, ib.start_ns):
+        return 0  # no summary; _scan() left the bounds unknown
+    overlap = ia.end_ns - ib.start_ns
+    if overlap <= 0:
+        return 0
+    # Compare against the FIRST file's span, not the shorter of the
+    # two: a recording stopped shortly after a roll leaves a tiny
+    # final chunk, and against that span an ordinary 1 s seam looks
+    # like a 50% overlap — which would refuse to widen and hand back
+    # the exact silent misordering this exists to fix. Parallel
+    # streams also START together; chunks start a chunk apart.
+    span = ia.end_ns - ia.start_ns
+    started_together = abs(ib.start_ns - ia.start_ns) < overlap
+    ra = ia.rotation_id
+    rb = ib.rotation_id
+    same_chain = (ra is not None and rb is not None and
+                  ra[0] == rb[0] and rb[1] == ra[1] + 1)
+    if not same_chain and started_together and overlap > span * _PARALLEL_OVERLAP_FRAC:
+        return None
+    return overlap
+
+
+def _continues(previous: _RotationIdentity | None, rotation: _RotationIdentity | None) -> bool:
+    return (rotation is not None and rotation[2] and previous is not None
+            and rotation[0] == previous[0] and rotation[1] == previous[1] + 1)
+
+
 class _StreamReader:
+    """Plan from summaries; only _stream_file needs a local, indexed MCAP."""
+
     # --- the single forward streaming pass ------------------------------- #
     def stream(
         self,
@@ -678,28 +722,46 @@ class _StreamReader:
         end_read = None if end_ns is None else end_ns + context_ns
         start_read = None if start_ns is None else start_ns - reorder_ns
         info_start = None if start_ns is None else start_ns - context_ns
+        imu_start = None if start_ns is None else start_ns - max(_IMU_LOOKBACK_NS, reorder_ns)
 
-        def _one_stream(members: list[int]) -> Iterator[tuple[Ns, Ns, Element]]:
+        def _one_stream(members: Sequence[int]) -> Iterator[tuple[Ns, Ns, Element | None]]:
+            # A sparse topic may occur only once per file. Release safe rows at EOF
+            # without fetching the next file just to advance the watermark. Rotation
+            # order need not be timestamp order, so use the entire remaining suffix.
+            frontier = {}
+            if len(self._streams) == 1 and not self._adapters:
+                earliest = None
+                for i in reversed(members):
+                    if earliest is not None:
+                        frontier[i] = earliest
+                    start = self._index[i].start_ns
+                    if start is None:
+                        break
+                    earliest = start if earliest is None else min(start, earliest)
             state = None
             previous = None
             for i, file_want in self._window_members(
-                    members, start_read, end_read, want, raw_all, raw_set, info_start):
+                    members, start_read, end_read, want, raw_all, raw_set, info_start, imu_start):
                 idx = self._index[i]
-                rotation = self._rotation_ids[idx.path]
-                continuing = (rotation is not None and rotation[2] and previous is not None and
-                              rotation[0] == previous[0] and rotation[1] == previous[1] + 1)
-                if not continuing:
+                rotation = idx.rotation_id
+                if not _continues(previous, rotation):
                     if state is not None and "flush" in state:
                         yield from state["flush"]()
                     state = {} if rotation is not None and not raw_all else None
-                yield from self._iter_file(
-                    self._files[i], idx, file_want, make_decoders, raw_all,
-                    end_ns=end_read, raw_set=raw_set, decoder_state=state)
                 previous = rotation
+                if not self._wanted_prefixed(idx, file_want, raw_all):
+                    continue
+                with self._stream_file(i) as (session, local):
+                    yield from session._iter_file(
+                        local.path, local, file_want, make_decoders, raw_all,
+                        end_ns=end_read, raw_set=raw_set, decoder_state=state)
+                # A continuing decoder may still hold frames from this file.
+                if i in frontier and not (state and state.get("decoders")):
+                    yield 0, frontier[i] + reorder_ns, None
             if state is not None and "flush" in state:
                 yield from state["flush"]()
 
-        def _raw() -> Iterator[tuple[Ns, Ns, Element]]:
+        def _raw() -> Iterator[tuple[Ns, Ns, Element | None]]:
             # Merged ACROSS streams by arrival, concatenated within one. Only one
             # file per stream is open at a time, so the cost is per stream rather
             # than per file. Keyed on arrival (item[1]) to match `_reorder`'s
@@ -712,7 +774,8 @@ class _StreamReader:
 
         # start/end and `t_ns` are the same clock — both are log_time (the bounds
         # come from SessionMeta's summary message_start_time/message_end_time).
-        ordered = _reorder(_raw(), reorder_ns)
+        source = _raw()
+        ordered = _reorder(source, reorder_ns)
         if pool is not None:
             ordered = pool.resolve(ordered)
         if exposure_cameras:
@@ -724,6 +787,7 @@ class _StreamReader:
                 if _in_window(el.t_ns, start_ns, end_ns):
                     yield el
         finally:
+            source.close()
             if pool is not None:
                 pool.close()
 
@@ -736,29 +800,31 @@ class _StreamReader:
             and strip_device_topic_prefix(topic, self._device) not in raw_set
         }
 
-    def _early_topics(self, idx, want, raw_set, info_start):
+    def _early_topics(self, idx, want, raw_set, info_start, imu_start):
         selected = set(self._wanted_prefixed(idx, want))
         # IMU offsets have no schema upper bound; a bundle in an old shard can
         # still emit in-window samples. Read those topics without old video.
+        # Bound firmware bundles, but never assume a custom adapter's time span.
         return {
             strip_device_topic_prefix(topic, self._device)
             for topic, schema, count in idx.topics()
             if count and topic in selected
             and strip_device_topic_prefix(topic, self._device) not in raw_set
-            and (schema in {IMU_RAW_SCHEMA, IMU_QUAT_SCHEMA} or schema in self._adapters
+            and (schema in self._adapters
+                 or (schema in {IMU_RAW_SCHEMA, IMU_QUAT_SCHEMA}
+                     and _spans_window(idx, imu_start, None))
                  or (topic.endswith(FRAME_INFO_SUFFIX)
                      and _spans_window(idx, info_start, None)))
         }
 
     def _window_members(self, members, start_ns, end_ns, want, raw_all, raw_set,
-                        info_start):
+                        info_start, imu_start):
         """Skip independent shards, retaining only required decode/sample context."""
         chains = []
         previous = None
         for i in members:
-            rotation = self._rotation_ids[self._index[i].path]
-            if (rotation is None or not rotation[2] or previous is None
-                    or rotation[0] != previous[0] or rotation[1] != previous[1] + 1):
+            rotation = self._index[i].rotation_id
+            if not _continues(previous, rotation):
                 chains.append([])
             chains[-1].append(i)
             previous = rotation
@@ -769,8 +835,7 @@ class _StreamReader:
             if not overlaps:
                 continue
             first, last = overlaps[0], overlaps[-1]
-            marked = self._rotation_ids[self._index[chain[first]].path] is not None
-            if (marked and start_ns is not None and not raw_all
+            if (first and start_ns is not None and not raw_all
                     and VIDEO_SCHEMA not in self._adapters):
                 preceding = set().union(*(
                     self._selected_video(self._index[i], want, raw_set)
@@ -786,7 +851,7 @@ class _StreamReader:
                 if i in selected or _spans_window(idx, start_ns, end_ns):
                     continue
                 if idx.end_ns is not None and idx.end_ns < start_ns:
-                    topics = self._early_topics(idx, want, raw_set, info_start)
+                    topics = self._early_topics(idx, want, raw_set, info_start, imu_start)
                     if topics:
                         selected[i] = topics
         for i in members:
@@ -806,15 +871,16 @@ class _StreamReader:
                      and strip_device_topic_prefix(topic, self._device) in needed}
             if not names:
                 continue
-            for _schema, channel, msg in self._read_messages(
-                    idx.path, topics=list(names), end_ns=start_ns + 1):
-                if names[channel.topic] not in needed:
-                    continue
-                video = message_class(VIDEO_SCHEMA).FromString(msg.data)
-                if is_keyframe(video.format, video.data):
-                    needed.discard(names[channel.topic])
-                    if not needed:
-                        return pos
+            with self._stream_file(chain[pos]) as (session, local):
+                for _schema, channel, msg in session._read_messages(
+                        local.path, topics=list(names), end_ns=start_ns + 1):
+                    if names[channel.topic] not in needed:
+                        continue
+                    video = message_class(VIDEO_SCHEMA).FromString(msg.data)
+                    if is_keyframe(video.format, video.data):
+                        needed.discard(names[channel.topic])
+                        if not needed:
+                            return pos
         return 0
 
     def _wanted_prefixed(
@@ -861,9 +927,12 @@ class _StreamReader:
             cams: set[str] = set()
             retired: set[str] = set()
             for idx in self._index:
-                current = _frame_info_is_current(idx)
+                current = idx.current_frame_info
                 for t in _frame_info_topics(idx):
-                    cam = strip_device_topic_prefix(t, self._device)[: -len(FRAME_INFO_SUFFIX)]
+                    canon = strip_device_topic_prefix(t, self._device)
+                    if canon is None:
+                        continue
+                    cam = canon[: -len(FRAME_INFO_SUFFIX)]
                     (cams if current else retired).add(cam)
             for cam in sorted(retired):
                 _log.warning(
@@ -979,31 +1048,17 @@ class _StreamReader:
         for members in self._streams:
             for a, b in zip(members, members[1:], strict=False):
                 ia, ib = self._index[a], self._index[b]
-                if None in (ia.end_ns, ia.start_ns, ib.end_ns, ib.start_ns):
-                    continue  # no summary; _scan() left the bounds unknown
-                overlap = ia.end_ns - ib.start_ns
-                if overlap <= 0:
-                    continue
-                # Compare against the FIRST file's span, not the shorter of the
-                # two: a recording stopped shortly after a roll leaves a tiny
-                # final chunk, and against that span an ordinary 1 s seam looks
-                # like a 50% overlap — which would refuse to widen and hand back
-                # the exact silent misordering this exists to fix. Parallel
-                # streams also START together; chunks start a chunk apart.
-                span = ia.end_ns - ia.start_ns
-                started_together = abs(ib.start_ns - ia.start_ns) < overlap
-                ra = self._rotation_ids[ia.path]
-                rb = self._rotation_ids[ib.path]
-                same_chain = (ra is not None and rb is not None and
-                              ra[0] == rb[0] and rb[1] == ra[1] + 1)
-                if not same_chain and started_together and overlap > span * _PARALLEL_OVERLAP_FRAC:
+                overlap = _seam_overlap(ia, ib)
+                if overlap is None:
+                    span = ia.end_ns - ia.start_ns
+                    overlap = ia.end_ns - ib.start_ns
                     _log.warning(
                         "%s and %s overlap over %.0f%% of their span — these look "
                         "like PARALLEL streams flattened into one list, not chunks "
                         "of one. Pass them as separate arguments "
                         "(Session.open(rec, sidecars=[...])) or they will not "
                         "re-interleave.",
-                        ia.path.name, ib.path.name, 100.0 * overlap / max(span, 1),
+                        ia.key, ib.key, 100.0 * overlap / max(span, 1),
                     )
                     continue
                 worst = max(worst, overlap)
@@ -1086,10 +1141,10 @@ class Session(_StreamReader):
             owner.extend([sid] * len(g))
         index = [_FileIndex(p, require_index=require_index) for p in flat]
         self._truncated = frozenset(p for p, ix in zip(flat, index, strict=True) if ix.truncated)
-        self._rotation_ids = {ix.path: self._rotation_identity(ix) for ix in index}
+        for ix in index:
+            ix.rotation_id = self._rotation_identity(ix)
         order = _rotation_order(
-            [ix.start_ns for ix in index],
-            [self._rotation_ids[ix.path] for ix in index], owner,
+            [ix.start_ns for ix in index], [ix.rotation_id for ix in index], owner,
         )
         self._files = [flat[i] for i in order]
         self._index = [index[i] for i in order]
@@ -1137,6 +1192,9 @@ class Session(_StreamReader):
                     f"(present: {sorted(present)}). Check the spelling — an "
                     f"override for an absent schema does nothing, silently."
                 )
+
+    def _stream_file(self, i):
+        return nullcontext((self, self._index[i]))
 
     @classmethod
     def open(
