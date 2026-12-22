@@ -536,7 +536,493 @@ class _FileIndex:
         return [(t, s, self.counts.get(cid, 0)) for cid, (t, s) in self.chan.items()]
 
 
-class Session:
+class _StreamReader:
+    # --- the single forward streaming pass ------------------------------- #
+    def stream(
+        self,
+        topics: Sequence[str] | None = None,
+        *,
+        start_ns: Ns | None = None,
+        end_ns: Ns | None = None,
+        gray: bool = False,
+        gpu: bool = False,
+        raw: bool | Collection[str] = False,
+        parallel_decode: bool = False,
+    ) -> Iterator[Element]:
+        """Yield ``Frame | ImuSample | Record`` in strict capture-time order.
+
+        ``topics`` selects canonical (prefix-stripped) topics; ``None`` = all
+        decodable (video + IMU). ``gray=True`` decodes mono8 (VIO). Bounded
+        memory: only a handful of decoded frames + one reorder window live.
+
+        ``gpu=True`` selects the NVDEC device-resident RGB decoder for the
+        **camera** streams (the depth fast-path): frames come out as on-GPU cupy
+        arrays with the *same* timestamps and frame set as the CPU path. This is
+        a construction-time choice — the decoder class is bound once here, ops
+        downstream never branch on it. Mixed camera+IMU streaming is supported:
+        NVDEC's deep pipeline hands frames back later than the access unit that
+        produced them, so the reorder window is widened by ``_NVDEC_LAG_NS`` to
+        keep the interleave in ``t_ns`` order (it costs ~15 device frames of heap).
+        VIO stays on the CPU/PyAV path; ``gray`` is unsupported with ``gpu``.
+
+        ``raw=True`` is **passthrough**: every topic, no decoding at all. Each
+        message comes back as a `Record` whose `data` holds the wire payload and
+        whose `msg` is None, so it can be written straight into another MCAP with
+        no parse and no re-serialize. With ``topics=None`` it selects EVERYTHING
+        rather than the decodable set — the only mode that does, because the point
+        is to reproduce a file rather than to interpret it. It also keeps the
+        reorder heap cheap: a compressed H.265 AU is ~35 KB against a decoded
+        1080p frame's ~6.2 MB, which is what makes a seam-sized window affordable.
+
+        ``raw`` also takes a **collection of canonical topics**: those stream as
+        passthrough `Record`s while every other selected topic decodes normally, in
+        ONE ordered pass. That is what a packager needs — stream-copy the video's
+        compressed access units while the IMU arrives already unbundled as
+        `ImuSample` — and a whole-call flag cannot express it, which used to force
+        consumers into two passes or a hand-rolled merge. ``topics`` must be given
+        and must contain them, so naming a raw topic that was never selected is an
+        error at the call rather than silence in the stream.
+
+        ``parallel_decode=True`` decodes each camera topic on its own worker thread
+        (CPU path only), ahead of the consumer. The stream is unchanged — same
+        elements, same order, same pixels — it only stops being bound by one core:
+        a 4+2+2-camera rig at 1080p decodes ~4-5x faster on a many-core host.
+        """
+        if parallel_decode and (raw is True or gpu):
+            raise ValueError(
+                "stream(parallel_decode=True) parallelizes the CPU decoder, so it "
+                "cannot combine with raw=True (no decoding) or gpu=True (NVDEC)"
+            )
+        if raw and (gray or gpu):
+            raise ValueError(
+                "stream(raw=True) does not decode, so `gray`/`gpu` — which only "
+                "choose a decoder — cannot apply"
+            )
+        raw_all = raw is True
+        raw_set = frozenset() if isinstance(raw, bool) else frozenset(raw)
+        want = set(topics) if topics is not None else None
+        if raw_set and want is None:
+            raise ValueError(
+                "stream(raw=<topics>) names a SUBSET of what is streamed, so "
+                "`topics` must be given too; use raw=True for whole-call passthrough"
+            )
+        if raw_set and not raw_set <= want:
+            raise ValueError(
+                "stream(raw=…) names topics that are not in `topics`: "
+                f"{', '.join(sorted(raw_set - want))}"
+            )
+        if gpu and want is not None:
+            # NVDEC has no MJPEG entry, so a named image topic would otherwise raise
+            # from inside the generator on its first message, nowhere near the call
+            # that chose `gpu`. Scoped to NAMED topics: an unnamed stills sidecar is
+            # not in `_DECODABLE`, so a bare `stream(gpu=True)` is unaffected and the
+            # depth path keeps working on any session that unions one.
+            stills = sorted(set(self._topics_of_schema(IMAGE_SCHEMA)) & want)
+            if stills:
+                raise ValueError(
+                    f"stream(gpu=True) cannot decode {IMAGE_SCHEMA} topics — NVDEC "
+                    f"has no MJPEG decoder. Drop gpu=True for: {', '.join(stills)}"
+                )
+        # `raw` decodes nothing, so binding a backend would raise on a combination
+        # the check above has already excused.
+        exposure_cameras = frozenset()
+        explicit_info = set()
+        if not raw_all:
+            selected = (want if want is not None else
+                        {t.topic for t in self.topics() if t.schema_name in _DECODABLE})
+            exposure_cameras = self._exposure_cams() & (selected - raw_set)
+            if exposure_cameras:
+                explicit_info = {cam + FRAME_INFO_SUFFIX for cam in exposure_cameras} & selected
+                want = selected | {cam + FRAME_INFO_SUFFIX for cam in exposure_cameras}
+        pool = DecodePool() if parallel_decode else None
+        make_decoders = (None if raw_all else
+                         self._decoder_binder(gray, gpu, "stream", attach_exposure=False,
+                                              pool=pool))
+        # Eager checks, lazy body — the shape `keyframe_stream` uses, and why every
+        # check above fires at the CALL rather than on the first `next()`.
+        return self._stream_elements(
+            want, start_ns=start_ns, end_ns=end_ns,
+            make_decoders=make_decoders, raw_all=raw_all, raw_set=raw_set,
+            reorder_ns=self._reorder_ns + (_NVDEC_LAG_NS if gpu else 0),
+            exposure_cameras=exposure_cameras, explicit_info=explicit_info,
+            pool=pool)
+
+    def _stream_elements(
+        self, want: set[str] | None, *, start_ns: Ns | None, end_ns: Ns | None,
+        make_decoders, raw_all: bool, reorder_ns: Ns,
+        raw_set: frozenset[str] = frozenset(),
+        exposure_cameras: frozenset[str] = frozenset(),
+        explicit_info: frozenset[str] = frozenset(),
+        pool: DecodePool | None = None,
+    ) -> Iterator[Element]:
+        # Early-stop bound pushed into the reader. `end_ns` alone would be correct
+        # (mcap's `end_time` is exclusive, exactly `_in_window`'s `t < end_ns`), but
+        # widen it by the reorder window so the heap sees every message that could
+        # still reorder AHEAD of an in-window element before the feed is cut — the
+        # same slack `_reorder`'s watermark waits out. Without this the pass decoded
+        # every remaining frame to EOF (and opened later chunks) only to have
+        # `_in_window` drop them, which is pathological for video: an end-bounded 2 s
+        # window paid to decode the rest of the recording.
+        #
+        # `start_ns` is symmetric but ONLY at whole-file granularity: a file that
+        # ends before the window cannot hold an in-window element, so it is skipped
+        # unopened (see `_one_stream`). It is still NOT pushed INTO the reader — a
+        # decoder entering a chunk mid-GOP has no keyframe, so the file that CONTAINS
+        # `start_ns` is read from its head and `_in_window` trims the front. Widen by
+        # the reorder window on this side too: an element whose `t_ns` is in-window
+        # can arrive (log_time, which bounds the file's summary) up to `reorder_ns`
+        # earlier, so a file ending within that slack of `start_ns` may still carry
+        # one. Without this a sparse window late in a long sharded recording decoded
+        # every preceding shard — the mirror of the end-bound pathology above.
+        context_ns = max(1_000_000_000, reorder_ns) if exposure_cameras else reorder_ns
+        end_read = None if end_ns is None else end_ns + context_ns
+        start_read = None if start_ns is None else start_ns - reorder_ns
+        info_start = None if start_ns is None else start_ns - context_ns
+
+        def _one_stream(members: list[int]) -> Iterator[tuple[Ns, Ns, Element]]:
+            state = None
+            previous = None
+            for i, file_want in self._window_members(
+                    members, start_read, end_read, want, raw_all, raw_set, info_start):
+                idx = self._index[i]
+                rotation = self._rotation_ids[idx.path]
+                continuing = (rotation is not None and rotation[2] and previous is not None and
+                              rotation[0] == previous[0] and rotation[1] == previous[1] + 1)
+                if not continuing:
+                    if state is not None and "flush" in state:
+                        yield from state["flush"]()
+                    state = {} if rotation is not None and not raw_all else None
+                yield from self._iter_file(
+                    self._files[i], idx, file_want, make_decoders, raw_all,
+                    end_ns=end_read, raw_set=raw_set, decoder_state=state)
+                previous = rotation
+            if state is not None and "flush" in state:
+                yield from state["flush"]()
+
+        def _raw() -> Iterator[tuple[Ns, Ns, Element]]:
+            # Merged ACROSS streams by arrival, concatenated within one. Only one
+            # file per stream is open at a time, so the cost is per stream rather
+            # than per file. Keyed on arrival (item[1]) to match `_reorder`'s
+            # watermark, which follows arrival and not the element's own `t_ns`.
+            gens = [_one_stream(m) for m in self._streams if m]
+            if len(gens) == 1:
+                yield from gens[0]
+                return
+            yield from heapq.merge(*gens, key=lambda it: it[1])
+
+        # start/end and `t_ns` are the same clock — both are log_time (the bounds
+        # come from SessionMeta's summary message_start_time/message_end_time).
+        ordered = _reorder(_raw(), reorder_ns)
+        if pool is not None:
+            ordered = pool.resolve(ordered)
+        if exposure_cameras:
+            from .exposure import join_exposure
+            ordered = join_exposure(ordered, exposure_cameras, emit_topics=explicit_info,
+                                    max_gap_ns=max(1_000_000_000, reorder_ns))
+        try:
+            for el in ordered:
+                if _in_window(el.t_ns, start_ns, end_ns):
+                    yield el
+        finally:
+            if pool is not None:
+                pool.close()
+
+    def _selected_video(self, idx, want, raw_set):
+        selected = set(self._wanted_prefixed(idx, want))
+        return {
+            strip_device_topic_prefix(topic, self._device)
+            for topic, schema, count in idx.topics()
+            if count and topic in selected and schema == VIDEO_SCHEMA
+            and strip_device_topic_prefix(topic, self._device) not in raw_set
+        }
+
+    def _early_topics(self, idx, want, raw_set, info_start):
+        selected = set(self._wanted_prefixed(idx, want))
+        # IMU offsets have no schema upper bound; a bundle in an old shard can
+        # still emit in-window samples. Read those topics without old video.
+        return {
+            strip_device_topic_prefix(topic, self._device)
+            for topic, schema, count in idx.topics()
+            if count and topic in selected
+            and strip_device_topic_prefix(topic, self._device) not in raw_set
+            and (schema in {IMU_RAW_SCHEMA, IMU_QUAT_SCHEMA} or schema in self._adapters
+                 or (topic.endswith(FRAME_INFO_SUFFIX)
+                     and _spans_window(idx, info_start, None)))
+        }
+
+    def _window_members(self, members, start_ns, end_ns, want, raw_all, raw_set,
+                        info_start):
+        """Skip independent shards, retaining only required decode/sample context."""
+        chains = []
+        previous = None
+        for i in members:
+            rotation = self._rotation_ids[self._index[i].path]
+            if (rotation is None or not rotation[2] or previous is None
+                    or rotation[0] != previous[0] or rotation[1] != previous[1] + 1):
+                chains.append([])
+            chains[-1].append(i)
+            previous = rotation
+        selected = {}
+        for chain in chains:
+            overlaps = [pos for pos, i in enumerate(chain)
+                        if _spans_window(self._index[i], start_ns, end_ns)]
+            if not overlaps:
+                continue
+            first, last = overlaps[0], overlaps[-1]
+            marked = self._rotation_ids[self._index[chain[first]].path] is not None
+            if (marked and start_ns is not None and not raw_all
+                    and VIDEO_SCHEMA not in self._adapters):
+                preceding = set().union(*(
+                    self._selected_video(self._index[i], want, raw_set)
+                    for i in chain[:first]))
+                needed = preceding & set().union(*(
+                    self._selected_video(self._index[i], want, raw_set)
+                    for i in chain[first:last + 1]))
+                first = self._preroll_start(chain, first, start_ns, needed)
+            selected.update((i, want) for i in chain[first:last + 1])
+        if start_ns is not None and not raw_all:
+            for i in members:
+                idx = self._index[i]
+                if i in selected or _spans_window(idx, start_ns, end_ns):
+                    continue
+                if idx.end_ns is not None and idx.end_ns < start_ns:
+                    topics = self._early_topics(idx, want, raw_set, info_start)
+                    if topics:
+                        selected[i] = topics
+        for i in members:
+            if i in selected:
+                yield i, selected[i]
+
+    def _preroll_start(self, chain, first, start_ns, needed):
+        # Independent wrist cameras can need a different preceding keyframe.
+        # Inspect access units without decoding the preceding recording.
+        if not needed:
+            return first
+        for pos in range(first, -1, -1):
+            idx = self._index[chain[pos]]
+            names = {topic: strip_device_topic_prefix(topic, self._device)
+                     for topic, schema, count in idx.topics()
+                     if count and schema == VIDEO_SCHEMA
+                     and strip_device_topic_prefix(topic, self._device) in needed}
+            if not names:
+                continue
+            for _schema, channel, msg in self._read_messages(
+                    idx.path, topics=list(names), end_ns=start_ns + 1):
+                if names[channel.topic] not in needed:
+                    continue
+                video = message_class(VIDEO_SCHEMA).FromString(msg.data)
+                if is_keyframe(video.format, video.data):
+                    needed.discard(names[channel.topic])
+                    if not needed:
+                        return pos
+        return 0
+
+    def _wanted_prefixed(
+        self, idx: _FileIndex, want: set[str] | None, raw_all: bool = False
+    ) -> list[str]:
+        """Prefixed topic names to read from this file.
+
+        ``want is None`` -> the decodable set only (video + IMU), unchanged: a bare
+        ``stream()`` over a session that unions sidecars must not suddenly start
+        emitting every derived topic.
+
+        ``want`` given -> exactly what was asked for, **any schema**. Naming a
+        derived topic IS the opt-in, so a sidecar reads back identically to a
+        native stream and `sync` can match it to its frames. It used to be
+        silently dropped here, which is the defect `docs/output.md` recorded.
+        """
+        out = []
+        for topic, schema, _n in idx.topics():
+            canon = strip_device_topic_prefix(topic, self._device)
+            if canon is None:
+                continue
+            if raw_all and want is None:
+                out.append(topic)  # passthrough: EVERY topic, decodable or not
+            elif want is None:
+                if schema in _DECODABLE:
+                    out.append(topic)
+            elif canon in want:
+                out.append(topic)
+        return out
+
+    def _topics_of_schema(self, schema: str) -> list[str]:
+        """Canonical topics carrying `schema`, sorted. Index-only, no file read."""
+        return sorted(t.topic for t in self.topics() if t.schema_name == schema)
+
+    def _exposure_cams(self) -> frozenset[str]:
+        """Canonical topics that HAVE a `frame_info` sibling, straight off the index.
+
+        The cheap half of the question `_exposure_at` asks. Answering "is there any
+        exposure for this topic at all" from the summary means a topic that has
+        none — every derived topic, and every camera on a recording with the stream
+        off — never triggers `_exposure_tracks`' second pass over the bytes.
+        """
+        if self._exposure_cams_set is None:
+            cams: set[str] = set()
+            retired: set[str] = set()
+            for idx in self._index:
+                current = _frame_info_is_current(idx)
+                for t in _frame_info_topics(idx):
+                    cam = strip_device_topic_prefix(t, self._device)[: -len(FRAME_INFO_SUFFIX)]
+                    (cams if current else retired).add(cam)
+            for cam in sorted(retired):
+                _log.warning(
+                    "%s%s: retired CameraFrameInfo format (no exposure_us) — no "
+                    "exposure from those files", cam, FRAME_INFO_SUFFIX)
+            self._exposure_cams_set = frozenset(cams)
+        return self._exposure_cams_set
+
+    def _decoder_binder(self, gray: bool, gpu: bool, what: str, *, attach_exposure=True,
+                        pool: DecodePool | None = None):
+        """Resolve the decode backend ONCE -> a ``video`` proto -> ``(emit, flush)``.
+
+        Both read paths bind a per-chunk decoder pair from the same two flags, and
+        `gray` is meaningless on the GPU side — so the refusal and the pixel-format
+        choice live here rather than being restated, with drifting wording, wherever
+        a pair is built. ``what`` only names the caller in that refusal.
+        """
+        if gpu and gray:
+            raise ValueError(f"{what}(gpu=True) decodes RGB only; gray is CPU-path")
+        if gpu:
+            return lambda proto, *, state=None: self._gpu_video_decoders(
+                proto, attach_exposure=attach_exposure, state=state)
+        pixel_format = "gray" if gray else "rgb24"
+        return lambda proto, *, state=None: cpu_video_decoders(
+            proto, pixel_format, self._exposure_at if attach_exposure else None,
+            state=state, pool=pool)
+
+    def _gpu_video_decoders(self, video, *, attach_exposure=True, state=None):
+        """Per-camera NVDEC decoders: device RGB frames self-timestamped by PTS."""
+        from ._gpu_decode import NvDecoder
+
+        state = {} if state is None else state
+        decoders = state.setdefault("decoders", {})
+        frame_ids = state.setdefault("frame_ids", {})
+        formats = state.setdefault("formats", {})
+
+        def emit(canon: str, t: Ns) -> Iterator[tuple[Ns, Ns, Element]]:
+            dec = decoders.get(canon)
+            if dec is not None and formats.get(canon) != (video.format, video.frame_id):
+                yield from flush_topic(canon)
+                decoders.pop(canon)
+                formats.pop(canon)
+                dec = None
+            if dec is None:
+                if (video.format.lower() in KEYFRAME_FORMATS and
+                        not is_keyframe(video.format, video.data)):
+                    return
+                formats[canon] = (video.format, video.frame_id)
+                dec = decoders[canon] = NvDecoder(video.format)
+            frame_ids[canon] = video.frame_id
+            # The decoder is deep-pipelined, so the frame coming out is an
+            # EARLIER one than the AU going in: `pts` is its own stamp, `t` the
+            # current AU's arrival.
+            for pts, img, ev in dec.decode(video.data, t):
+                exposure = self._exposure_at(canon, pts) if attach_exposure else None
+                yield pts, t, Frame(canon, pts, img, frame_ids[canon],
+                                    event=ev, exposure=exposure)
+
+        def flush_topic(canon):
+            dec = decoders.get(canon)
+            if dec is None:
+                return
+            for pts, img, ev in dec.flush():
+                exposure = self._exposure_at(canon, pts) if attach_exposure else None
+                yield pts, pts, Frame(canon, pts, img, frame_ids[canon],
+                                      event=ev, exposure=exposure)
+
+        def flush():
+            for canon in decoders:
+                yield from flush_topic(canon)
+
+        state["flush_topic"] = flush_topic
+
+        return emit, flush
+
+    def _seam_slack(self) -> Ns:
+        """How far a chunk boundary hands time BACK, worst case, across streams.
+
+        A recorder rolls to a new chunk without draining what it already holds,
+        so chunk N+1's first message can predate chunk N's last by a wide margin
+        — measured on a real 6-chunk ego session: **985, 374, 750, 74 and 316 ms**
+        at the five seams. Within a chunk everything is ordered; only the seam
+        inverts, and only between the two files that meet there.
+
+        `_reorder`'s watermark follows arrival and is monotone, so once it has
+        passed chunk N's tail those elements are gone — and chunk N+1 then yields
+        earlier stamps into an already-advanced stream. At the old fixed 50 ms
+        window that is a **silent** ordering break for every multi-chunk reader,
+        not just one: `sync` drops pairs whose partner already left, a filter fed
+        a backwards stamp rejects it, and a sidecar comes out non-monotone.
+
+        The seam is a measurable property of the input, not a guess, and the
+        per-file summaries are already indexed — so size the window from the data
+        instead of picking a number big enough to hurt. Single-chunk sessions
+        measure 0 and keep the caller's floor exactly; a session pays only for the
+        overlap it actually has.
+
+        Cost is real and worth stating: the heap holds roughly one window of
+        elements, and in DECODED mode a stereo 1080p frame is ~6.2 MB, so a ~1 s
+        window is a few hundred MB. `raw=True` holds the compressed AU (~35 KB)
+        instead, which is why stages/merge can afford the same window cheaply.
+
+        **A seam is a small overlap between otherwise sequential files**, and that
+        is what makes this safe to do automatically. Two files that overlap for
+        most of their span are not chunks at all — they are parallel streams that
+        the caller flattened into one list, the mistake `__init__` documents. Left
+        unchecked, that case measures an "overlap" of the entire recording and
+        would buffer the whole file. So it is diagnosed and refused rather than
+        accommodated: widening to a whole recording trades silent misordering for
+        silent memory exhaustion, which is not a trade.
+        """
+        worst = 0
+        for members in self._streams:
+            for a, b in zip(members, members[1:], strict=False):
+                ia, ib = self._index[a], self._index[b]
+                if None in (ia.end_ns, ia.start_ns, ib.end_ns, ib.start_ns):
+                    continue  # no summary; _scan() left the bounds unknown
+                overlap = ia.end_ns - ib.start_ns
+                if overlap <= 0:
+                    continue
+                # Compare against the FIRST file's span, not the shorter of the
+                # two: a recording stopped shortly after a roll leaves a tiny
+                # final chunk, and against that span an ordinary 1 s seam looks
+                # like a 50% overlap — which would refuse to widen and hand back
+                # the exact silent misordering this exists to fix. Parallel
+                # streams also START together; chunks start a chunk apart.
+                span = ia.end_ns - ia.start_ns
+                started_together = abs(ib.start_ns - ia.start_ns) < overlap
+                ra = self._rotation_ids[ia.path]
+                rb = self._rotation_ids[ib.path]
+                same_chain = (ra is not None and rb is not None and
+                              ra[0] == rb[0] and rb[1] == ra[1] + 1)
+                if not same_chain and started_together and overlap > span * _PARALLEL_OVERLAP_FRAC:
+                    _log.warning(
+                        "%s and %s overlap over %.0f%% of their span — these look "
+                        "like PARALLEL streams flattened into one list, not chunks "
+                        "of one. Pass them as separate arguments "
+                        "(Session.open(rec, sidecars=[...])) or they will not "
+                        "re-interleave.",
+                        ia.path.name, ib.path.name, 100.0 * overlap / max(span, 1),
+                    )
+                    continue
+                worst = max(worst, overlap)
+        if worst > _MAX_SEAM_SLACK_NS:
+            _log.warning(
+                "chunk seams overlap by up to %.1f s, past the %.0f s ceiling — "
+                "clamping. Elements beyond the clamp may still be emitted out of "
+                "order; these files may not be chunks of one stream.",
+                worst / 1e9, _MAX_SEAM_SLACK_NS / 1e9)
+            worst = _MAX_SEAM_SLACK_NS
+        elif worst > 0:
+            _log.info(
+                "chunk seams overlap by up to %.0f ms; widening the reorder "
+                "window to cover it", worst / 1e6,
+            )
+        return worst
+
+
+class Session(_StreamReader):
     """Streaming, bounded-memory reader over a union of MCAP sources."""
 
     def __init__(
@@ -651,88 +1137,6 @@ class Session:
                     f"(present: {sorted(present)}). Check the spelling — an "
                     f"override for an absent schema does nothing, silently."
                 )
-
-    def _seam_slack(self) -> Ns:
-        """How far a chunk boundary hands time BACK, worst case, across streams.
-
-        A recorder rolls to a new chunk without draining what it already holds,
-        so chunk N+1's first message can predate chunk N's last by a wide margin
-        — measured on a real 6-chunk ego session: **985, 374, 750, 74 and 316 ms**
-        at the five seams. Within a chunk everything is ordered; only the seam
-        inverts, and only between the two files that meet there.
-
-        `_reorder`'s watermark follows arrival and is monotone, so once it has
-        passed chunk N's tail those elements are gone — and chunk N+1 then yields
-        earlier stamps into an already-advanced stream. At the old fixed 50 ms
-        window that is a **silent** ordering break for every multi-chunk reader,
-        not just one: `sync` drops pairs whose partner already left, a filter fed
-        a backwards stamp rejects it, and a sidecar comes out non-monotone.
-
-        The seam is a measurable property of the input, not a guess, and the
-        per-file summaries are already indexed — so size the window from the data
-        instead of picking a number big enough to hurt. Single-chunk sessions
-        measure 0 and keep the caller's floor exactly; a session pays only for the
-        overlap it actually has.
-
-        Cost is real and worth stating: the heap holds roughly one window of
-        elements, and in DECODED mode a stereo 1080p frame is ~6.2 MB, so a ~1 s
-        window is a few hundred MB. `raw=True` holds the compressed AU (~35 KB)
-        instead, which is why stages/merge can afford the same window cheaply.
-
-        **A seam is a small overlap between otherwise sequential files**, and that
-        is what makes this safe to do automatically. Two files that overlap for
-        most of their span are not chunks at all — they are parallel streams that
-        the caller flattened into one list, the mistake `__init__` documents. Left
-        unchecked, that case measures an "overlap" of the entire recording and
-        would buffer the whole file. So it is diagnosed and refused rather than
-        accommodated: widening to a whole recording trades silent misordering for
-        silent memory exhaustion, which is not a trade.
-        """
-        worst = 0
-        for members in self._streams:
-            for a, b in zip(members, members[1:], strict=False):
-                ia, ib = self._index[a], self._index[b]
-                if None in (ia.end_ns, ia.start_ns, ib.end_ns, ib.start_ns):
-                    continue  # no summary; _scan() left the bounds unknown
-                overlap = ia.end_ns - ib.start_ns
-                if overlap <= 0:
-                    continue
-                # Compare against the FIRST file's span, not the shorter of the
-                # two: a recording stopped shortly after a roll leaves a tiny
-                # final chunk, and against that span an ordinary 1 s seam looks
-                # like a 50% overlap — which would refuse to widen and hand back
-                # the exact silent misordering this exists to fix. Parallel
-                # streams also START together; chunks start a chunk apart.
-                span = ia.end_ns - ia.start_ns
-                started_together = abs(ib.start_ns - ia.start_ns) < overlap
-                ra = self._rotation_ids[ia.path]
-                rb = self._rotation_ids[ib.path]
-                same_chain = (ra is not None and rb is not None and
-                              ra[0] == rb[0] and rb[1] == ra[1] + 1)
-                if not same_chain and started_together and overlap > span * _PARALLEL_OVERLAP_FRAC:
-                    _log.warning(
-                        "%s and %s overlap over %.0f%% of their span — these look "
-                        "like PARALLEL streams flattened into one list, not chunks "
-                        "of one. Pass them as separate arguments "
-                        "(Session.open(rec, sidecars=[...])) or they will not "
-                        "re-interleave.",
-                        ia.path.name, ib.path.name, 100.0 * overlap / max(span, 1),
-                    )
-                    continue
-                worst = max(worst, overlap)
-        if worst > _MAX_SEAM_SLACK_NS:
-            _log.warning(
-                "chunk seams overlap by up to %.1f s, past the %.0f s ceiling — "
-                "clamping. Elements beyond the clamp may still be emitted out of "
-                "order; these files may not be chunks of one stream.",
-                worst / 1e9, _MAX_SEAM_SLACK_NS / 1e9)
-            worst = _MAX_SEAM_SLACK_NS
-        elif worst > 0:
-            _log.info(
-                "chunk seams overlap by up to %.0f ms; widening the reorder "
-                "window to cover it", worst / 1e6,
-            )
-        return worst
 
     @classmethod
     def open(
@@ -1178,320 +1582,12 @@ class Session:
             capture=capture,
         )
 
-    # --- the single forward streaming pass ------------------------------- #
-    def stream(
-        self,
-        topics: Sequence[str] | None = None,
-        *,
-        start_ns: Ns | None = None,
-        end_ns: Ns | None = None,
-        gray: bool = False,
-        gpu: bool = False,
-        raw: bool | Collection[str] = False,
-        parallel_decode: bool = False,
-    ) -> Iterator[Element]:
-        """Yield ``Frame | ImuSample | Record`` in strict capture-time order.
-
-        ``topics`` selects canonical (prefix-stripped) topics; ``None`` = all
-        decodable (video + IMU). ``gray=True`` decodes mono8 (VIO). Bounded
-        memory: only a handful of decoded frames + one reorder window live.
-
-        ``gpu=True`` selects the NVDEC device-resident RGB decoder for the
-        **camera** streams (the depth fast-path): frames come out as on-GPU cupy
-        arrays with the *same* timestamps and frame set as the CPU path. This is
-        a construction-time choice — the decoder class is bound once here, ops
-        downstream never branch on it. Mixed camera+IMU streaming is supported:
-        NVDEC's deep pipeline hands frames back later than the access unit that
-        produced them, so the reorder window is widened by ``_NVDEC_LAG_NS`` to
-        keep the interleave in ``t_ns`` order (it costs ~15 device frames of heap).
-        VIO stays on the CPU/PyAV path; ``gray`` is unsupported with ``gpu``.
-
-        ``raw=True`` is **passthrough**: every topic, no decoding at all. Each
-        message comes back as a `Record` whose `data` holds the wire payload and
-        whose `msg` is None, so it can be written straight into another MCAP with
-        no parse and no re-serialize. With ``topics=None`` it selects EVERYTHING
-        rather than the decodable set — the only mode that does, because the point
-        is to reproduce a file rather than to interpret it. It also keeps the
-        reorder heap cheap: a compressed H.265 AU is ~35 KB against a decoded
-        1080p frame's ~6.2 MB, which is what makes a seam-sized window affordable.
-
-        ``raw`` also takes a **collection of canonical topics**: those stream as
-        passthrough `Record`s while every other selected topic decodes normally, in
-        ONE ordered pass. That is what a packager needs — stream-copy the video's
-        compressed access units while the IMU arrives already unbundled as
-        `ImuSample` — and a whole-call flag cannot express it, which used to force
-        consumers into two passes or a hand-rolled merge. ``topics`` must be given
-        and must contain them, so naming a raw topic that was never selected is an
-        error at the call rather than silence in the stream.
-
-        ``parallel_decode=True`` decodes each camera topic on its own worker thread
-        (CPU path only), ahead of the consumer. The stream is unchanged — same
-        elements, same order, same pixels — it only stops being bound by one core:
-        a 4+2+2-camera rig at 1080p decodes ~4-5x faster on a many-core host.
-        """
-        if parallel_decode and (raw is True or gpu):
-            raise ValueError(
-                "stream(parallel_decode=True) parallelizes the CPU decoder, so it "
-                "cannot combine with raw=True (no decoding) or gpu=True (NVDEC)"
-            )
-        if raw and (gray or gpu):
-            raise ValueError(
-                "stream(raw=True) does not decode, so `gray`/`gpu` — which only "
-                "choose a decoder — cannot apply"
-            )
-        raw_all = raw is True
-        raw_set = frozenset() if isinstance(raw, bool) else frozenset(raw)
-        want = set(topics) if topics is not None else None
-        if raw_set and want is None:
-            raise ValueError(
-                "stream(raw=<topics>) names a SUBSET of what is streamed, so "
-                "`topics` must be given too; use raw=True for whole-call passthrough"
-            )
-        if raw_set and not raw_set <= want:
-            raise ValueError(
-                "stream(raw=…) names topics that are not in `topics`: "
-                f"{', '.join(sorted(raw_set - want))}"
-            )
-        if gpu and want is not None:
-            # NVDEC has no MJPEG entry, so a named image topic would otherwise raise
-            # from inside the generator on its first message, nowhere near the call
-            # that chose `gpu`. Scoped to NAMED topics: an unnamed stills sidecar is
-            # not in `_DECODABLE`, so a bare `stream(gpu=True)` is unaffected and the
-            # depth path keeps working on any session that unions one.
-            stills = sorted(set(self._topics_of_schema(IMAGE_SCHEMA)) & want)
-            if stills:
-                raise ValueError(
-                    f"stream(gpu=True) cannot decode {IMAGE_SCHEMA} topics — NVDEC "
-                    f"has no MJPEG decoder. Drop gpu=True for: {', '.join(stills)}"
-                )
-        # `raw` decodes nothing, so binding a backend would raise on a combination
-        # the check above has already excused.
-        exposure_cameras = frozenset()
-        explicit_info = set()
-        if not raw_all:
-            selected = (want if want is not None else
-                        {t.topic for t in self.topics() if t.schema_name in _DECODABLE})
-            exposure_cameras = self._exposure_cams() & (selected - raw_set)
-            if exposure_cameras:
-                explicit_info = {cam + FRAME_INFO_SUFFIX for cam in exposure_cameras} & selected
-                want = selected | {cam + FRAME_INFO_SUFFIX for cam in exposure_cameras}
-        pool = DecodePool() if parallel_decode else None
-        make_decoders = (None if raw_all else
-                         self._decoder_binder(gray, gpu, "stream", attach_exposure=False,
-                                              pool=pool))
-        # Eager checks, lazy body — the shape `keyframe_stream` uses, and why every
-        # check above fires at the CALL rather than on the first `next()`.
-        return self._stream_elements(
-            want, start_ns=start_ns, end_ns=end_ns,
-            make_decoders=make_decoders, raw_all=raw_all, raw_set=raw_set,
-            reorder_ns=self._reorder_ns + (_NVDEC_LAG_NS if gpu else 0),
-            exposure_cameras=exposure_cameras, explicit_info=explicit_info,
-            pool=pool)
-
-    def _stream_elements(
-        self, want: set[str] | None, *, start_ns: Ns | None, end_ns: Ns | None,
-        make_decoders, raw_all: bool, reorder_ns: Ns,
-        raw_set: frozenset[str] = frozenset(),
-        exposure_cameras: frozenset[str] = frozenset(),
-        explicit_info: frozenset[str] = frozenset(),
-        pool: DecodePool | None = None,
-    ) -> Iterator[Element]:
-        # Early-stop bound pushed into the reader. `end_ns` alone would be correct
-        # (mcap's `end_time` is exclusive, exactly `_in_window`'s `t < end_ns`), but
-        # widen it by the reorder window so the heap sees every message that could
-        # still reorder AHEAD of an in-window element before the feed is cut — the
-        # same slack `_reorder`'s watermark waits out. Without this the pass decoded
-        # every remaining frame to EOF (and opened later chunks) only to have
-        # `_in_window` drop them, which is pathological for video: an end-bounded 2 s
-        # window paid to decode the rest of the recording.
-        #
-        # `start_ns` is symmetric but ONLY at whole-file granularity: a file that
-        # ends before the window cannot hold an in-window element, so it is skipped
-        # unopened (see `_one_stream`). It is still NOT pushed INTO the reader — a
-        # decoder entering a chunk mid-GOP has no keyframe, so the file that CONTAINS
-        # `start_ns` is read from its head and `_in_window` trims the front. Widen by
-        # the reorder window on this side too: an element whose `t_ns` is in-window
-        # can arrive (log_time, which bounds the file's summary) up to `reorder_ns`
-        # earlier, so a file ending within that slack of `start_ns` may still carry
-        # one. Without this a sparse window late in a long sharded recording decoded
-        # every preceding shard — the mirror of the end-bound pathology above.
-        context_ns = max(1_000_000_000, reorder_ns) if exposure_cameras else reorder_ns
-        end_read = None if end_ns is None else end_ns + context_ns
-        start_read = None if start_ns is None else start_ns - reorder_ns
-        info_start = None if start_ns is None else start_ns - context_ns
-
-        def _one_stream(members: list[int]) -> Iterator[tuple[Ns, Ns, Element]]:
-            state = None
-            previous = None
-            for i, file_want in self._window_members(
-                    members, start_read, end_read, want, raw_all, raw_set, info_start):
-                idx = self._index[i]
-                rotation = self._rotation_ids[idx.path]
-                continuing = (rotation is not None and rotation[2] and previous is not None and
-                              rotation[0] == previous[0] and rotation[1] == previous[1] + 1)
-                if not continuing:
-                    if state is not None and "flush" in state:
-                        yield from state["flush"]()
-                    state = {} if rotation is not None and not raw_all else None
-                yield from self._iter_file(
-                    self._files[i], idx, file_want, make_decoders, raw_all,
-                    end_ns=end_read, raw_set=raw_set, decoder_state=state)
-                previous = rotation
-            if state is not None and "flush" in state:
-                yield from state["flush"]()
-
-        def _raw() -> Iterator[tuple[Ns, Ns, Element]]:
-            # Merged ACROSS streams by arrival, concatenated within one. Only one
-            # file per stream is open at a time, so the cost is per stream rather
-            # than per file. Keyed on arrival (item[1]) to match `_reorder`'s
-            # watermark, which follows arrival and not the element's own `t_ns`.
-            gens = [_one_stream(m) for m in self._streams if m]
-            if len(gens) == 1:
-                yield from gens[0]
-                return
-            yield from heapq.merge(*gens, key=lambda it: it[1])
-
-        # start/end and `t_ns` are the same clock — both are log_time (the bounds
-        # come from SessionMeta's summary message_start_time/message_end_time).
-        ordered = _reorder(_raw(), reorder_ns)
-        if pool is not None:
-            ordered = pool.resolve(ordered)
-        if exposure_cameras:
-            from .exposure import join_exposure
-            ordered = join_exposure(ordered, exposure_cameras, emit_topics=explicit_info,
-                                    max_gap_ns=max(1_000_000_000, reorder_ns))
-        try:
-            for el in ordered:
-                if _in_window(el.t_ns, start_ns, end_ns):
-                    yield el
-        finally:
-            if pool is not None:
-                pool.close()
-
-    def _selected_video(self, idx, want, raw_set):
-        selected = set(self._wanted_prefixed(idx, want))
-        return {
-            strip_device_topic_prefix(topic, self._device)
-            for topic, schema, count in idx.topics()
-            if count and topic in selected and schema == VIDEO_SCHEMA
-            and strip_device_topic_prefix(topic, self._device) not in raw_set
-        }
-
-    def _early_topics(self, idx, want, raw_set, info_start):
-        selected = set(self._wanted_prefixed(idx, want))
-        # IMU offsets have no schema upper bound; a bundle in an old shard can
-        # still emit in-window samples. Read those topics without old video.
-        return {
-            strip_device_topic_prefix(topic, self._device)
-            for topic, schema, count in idx.topics()
-            if count and topic in selected
-            and strip_device_topic_prefix(topic, self._device) not in raw_set
-            and (schema in {IMU_RAW_SCHEMA, IMU_QUAT_SCHEMA} or schema in self._adapters
-                 or (topic.endswith(FRAME_INFO_SUFFIX)
-                     and _spans_window(idx, info_start, None)))
-        }
-
-    def _window_members(self, members, start_ns, end_ns, want, raw_all, raw_set,
-                        info_start):
-        """Skip independent shards, retaining only required decode/sample context."""
-        chains = []
-        previous = None
-        for i in members:
-            rotation = self._rotation_ids[self._index[i].path]
-            if (rotation is None or not rotation[2] or previous is None
-                    or rotation[0] != previous[0] or rotation[1] != previous[1] + 1):
-                chains.append([])
-            chains[-1].append(i)
-            previous = rotation
-        selected = {}
-        for chain in chains:
-            overlaps = [pos for pos, i in enumerate(chain)
-                        if _spans_window(self._index[i], start_ns, end_ns)]
-            if not overlaps:
-                continue
-            first, last = overlaps[0], overlaps[-1]
-            marked = self._rotation_ids[self._index[chain[first]].path] is not None
-            if (marked and start_ns is not None and not raw_all
-                    and VIDEO_SCHEMA not in self._adapters):
-                preceding = set().union(*(
-                    self._selected_video(self._index[i], want, raw_set)
-                    for i in chain[:first]))
-                needed = preceding & set().union(*(
-                    self._selected_video(self._index[i], want, raw_set)
-                    for i in chain[first:last + 1]))
-                first = self._preroll_start(chain, first, start_ns, needed)
-            selected.update((i, want) for i in chain[first:last + 1])
-        if start_ns is not None and not raw_all:
-            for i in members:
-                idx = self._index[i]
-                if i in selected or _spans_window(idx, start_ns, end_ns):
-                    continue
-                if idx.end_ns is not None and idx.end_ns < start_ns:
-                    topics = self._early_topics(idx, want, raw_set, info_start)
-                    if topics:
-                        selected[i] = topics
-        for i in members:
-            if i in selected:
-                yield i, selected[i]
-
-    def _preroll_start(self, chain, first, start_ns, needed):
-        # Independent wrist cameras can need a different preceding keyframe.
-        # Inspect access units without decoding the preceding recording.
-        if not needed:
-            return first
-        for pos in range(first, -1, -1):
-            idx = self._index[chain[pos]]
-            names = {topic: strip_device_topic_prefix(topic, self._device)
-                     for topic, schema, count in idx.topics()
-                     if count and schema == VIDEO_SCHEMA
-                     and strip_device_topic_prefix(topic, self._device) in needed}
-            if not names:
-                continue
-            for _schema, channel, msg in self._read_messages(
-                    idx.path, topics=list(names), end_ns=start_ns + 1):
-                if names[channel.topic] not in needed:
-                    continue
-                video = message_class(VIDEO_SCHEMA).FromString(msg.data)
-                if is_keyframe(video.format, video.data):
-                    needed.discard(names[channel.topic])
-                    if not needed:
-                        return pos
-        return 0
-
     def _rotation_identity(self, idx: _FileIndex) -> _RotationIdentity | None:
         if idx.metadata_names is not None and ROTATION_METADATA not in idx.metadata_names:
             return None
         rows = [m.metadata for m in self._iter_file_metadata(idx.path)
                 if m.name == ROTATION_METADATA]
         return _rotation_from_metadata(rows, idx.path)
-
-    def _wanted_prefixed(
-        self, idx: _FileIndex, want: set[str] | None, raw_all: bool = False
-    ) -> list[str]:
-        """Prefixed topic names to read from this file.
-
-        ``want is None`` -> the decodable set only (video + IMU), unchanged: a bare
-        ``stream()`` over a session that unions sidecars must not suddenly start
-        emitting every derived topic.
-
-        ``want`` given -> exactly what was asked for, **any schema**. Naming a
-        derived topic IS the opt-in, so a sidecar reads back identically to a
-        native stream and `sync` can match it to its frames. It used to be
-        silently dropped here, which is the defect `docs/output.md` recorded.
-        """
-        out = []
-        for topic, schema, _n in idx.topics():
-            canon = strip_device_topic_prefix(topic, self._device)
-            if canon is None:
-                continue
-            if raw_all and want is None:
-                out.append(topic)  # passthrough: EVERY topic, decodable or not
-            elif want is None:
-                if schema in _DECODABLE:
-                    out.append(topic)
-            elif canon in want:
-                out.append(topic)
-        return out
 
     def _iter_file_raw(
         self, path: Path, wanted: list[str], *, end_ns: Ns | None = None,
@@ -1917,10 +2013,6 @@ class Session:
                 return topic
         return None
 
-    def _topics_of_schema(self, schema: str) -> list[str]:
-        """Canonical topics carrying `schema`, sorted. Index-only, no file read."""
-        return sorted(t.topic for t in self.topics() if t.schema_name == schema)
-
     def _require_video_topic(self, topic: str) -> None:
         """Fail before any read if `topic` is not a video stream in this session.
 
@@ -1937,29 +2029,6 @@ class Session:
             f"{', '.join(present) or 'none'}"
         )
 
-    def _exposure_cams(self) -> frozenset[str]:
-        """Canonical topics that HAVE a `frame_info` sibling, straight off the index.
-
-        The cheap half of the question `_exposure_at` asks. Answering "is there any
-        exposure for this topic at all" from the summary means a topic that has
-        none — every derived topic, and every camera on a recording with the stream
-        off — never triggers `_exposure_tracks`' second pass over the bytes.
-        """
-        if self._exposure_cams_set is None:
-            cams: set[str] = set()
-            retired: set[str] = set()
-            for idx in self._index:
-                current = _frame_info_is_current(idx)
-                for t in _frame_info_topics(idx):
-                    cam = strip_device_topic_prefix(t, self._device)[: -len(FRAME_INFO_SUFFIX)]
-                    (cams if current else retired).add(cam)
-            for cam in sorted(retired):
-                _log.warning(
-                    "%s%s: retired CameraFrameInfo format (no exposure_us) — no "
-                    "exposure from those files", cam, FRAME_INFO_SUFFIX)
-            self._exposure_cams_set = frozenset(cams)
-        return self._exposure_cams_set
-
     def _exposure_at(self, canon: str, t_ns: Ns) -> FrameExposure | None:
         """This camera's exposure for a frame, or None when the stream is off.
 
@@ -1974,73 +2043,6 @@ class Session:
             return None
         track = self._exposure_tracks().get(canon)
         return track.at(t_ns) if track else None
-
-    def _decoder_binder(self, gray: bool, gpu: bool, what: str, *, attach_exposure=True,
-                        pool: DecodePool | None = None):
-        """Resolve the decode backend ONCE -> a ``video`` proto -> ``(emit, flush)``.
-
-        Both read paths bind a per-chunk decoder pair from the same two flags, and
-        `gray` is meaningless on the GPU side — so the refusal and the pixel-format
-        choice live here rather than being restated, with drifting wording, wherever
-        a pair is built. ``what`` only names the caller in that refusal.
-        """
-        if gpu and gray:
-            raise ValueError(f"{what}(gpu=True) decodes RGB only; gray is CPU-path")
-        if gpu:
-            return lambda proto, *, state=None: self._gpu_video_decoders(
-                proto, attach_exposure=attach_exposure, state=state)
-        pixel_format = "gray" if gray else "rgb24"
-        return lambda proto, *, state=None: cpu_video_decoders(
-            proto, pixel_format, self._exposure_at if attach_exposure else None,
-            state=state, pool=pool)
-
-    def _gpu_video_decoders(self, video, *, attach_exposure=True, state=None):
-        """Per-camera NVDEC decoders: device RGB frames self-timestamped by PTS."""
-        from ._gpu_decode import NvDecoder
-
-        state = {} if state is None else state
-        decoders = state.setdefault("decoders", {})
-        frame_ids = state.setdefault("frame_ids", {})
-        formats = state.setdefault("formats", {})
-
-        def emit(canon: str, t: Ns) -> Iterator[tuple[Ns, Ns, Element]]:
-            dec = decoders.get(canon)
-            if dec is not None and formats.get(canon) != (video.format, video.frame_id):
-                yield from flush_topic(canon)
-                decoders.pop(canon)
-                formats.pop(canon)
-                dec = None
-            if dec is None:
-                if (video.format.lower() in KEYFRAME_FORMATS and
-                        not is_keyframe(video.format, video.data)):
-                    return
-                formats[canon] = (video.format, video.frame_id)
-                dec = decoders[canon] = NvDecoder(video.format)
-            frame_ids[canon] = video.frame_id
-            # The decoder is deep-pipelined, so the frame coming out is an
-            # EARLIER one than the AU going in: `pts` is its own stamp, `t` the
-            # current AU's arrival.
-            for pts, img, ev in dec.decode(video.data, t):
-                exposure = self._exposure_at(canon, pts) if attach_exposure else None
-                yield pts, t, Frame(canon, pts, img, frame_ids[canon],
-                                    event=ev, exposure=exposure)
-
-        def flush_topic(canon):
-            dec = decoders.get(canon)
-            if dec is None:
-                return
-            for pts, img, ev in dec.flush():
-                exposure = self._exposure_at(canon, pts) if attach_exposure else None
-                yield pts, pts, Frame(canon, pts, img, frame_ids[canon],
-                                      event=ev, exposure=exposure)
-
-        def flush():
-            for canon in decoders:
-                yield from flush_topic(canon)
-
-        state["flush_topic"] = flush_topic
-
-        return emit, flush
 
 
 # --------------------------------------------------------------------------- #
