@@ -43,6 +43,30 @@ CAM_D = [0.01, -0.002, 0.0003, -0.0001]
 CAM_W, CAM_H = 640, 480
 
 
+# Wide-angle fisheye intrinsics (165.5 x 84.6 degrees).
+# `CAM_K`/`CAM_D` above is a 79 x 60 degree near-pinhole wearing
+# a kannala_brandt label, which exercises none of the wide-angle geometry — and under
+# OpenCV's own `estimateNewCameraMatrixForUndistortRectify(balance=0)` these
+# coefficients return fx = 0.0013 and a 71% black frame at any resolution, so they are
+# also the regression case. Only K scales with resolution; D is a function of the ray
+# angle, so it is resolution-independent.
+FISHEYE_K = [[745.02, 0, 1017.97], [0, 745.02, 568.31], [0, 0, 1.0]]
+FISHEYE_D = [-0.02915722, -0.01143059, 0.01394868, -0.00575969]
+FISHEYE_W, FISHEYE_H = 1920, 1080
+
+
+def fisheye_K(w=CAM_W, h=CAM_H):
+    """`FISHEYE_K` on a `w` x `h` fixture grid — same optics, cheaper to encode.
+
+    Only K scales; `FISHEYE_D` is used as-is, so the field of view is identical at
+    any fixture size.
+    """
+    K = np.asarray(FISHEYE_K, float).copy()
+    K[0] *= w / FISHEYE_W
+    K[1] *= h / FISHEYE_H
+    return K
+
+
 def indexed_frames(n, h=64, w=96):
     """n RGB frames whose red channel ramps per frame (content == index)."""
     out = []

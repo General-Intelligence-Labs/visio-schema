@@ -413,10 +413,13 @@ def test_pyproject_declares_console_script_and_display_extra() -> None:
     # drift back to feature-gating.
     #   display — the viewer + `--serve` launcher (~600 MB with rerun's pyarrow)
     #   reader  — scipy for the extrinsics parse, av to decode
+    #   rectify — opencv-python-headless for fisheye undistortion and stereo rectification
     #   gpu     — cupy + PyNvVideoCodec for NVDEC decode, ~GB, NVIDIA's index
     #   dataset — pyarrow for the episode tables, av for the mp4 writer
     #   qr      — a rasteriser, for the final PNG render only
-    assert set(extras) == {"display", "reader", "gpu", "dataset", "qr", "dev"}
+    assert set(extras) == {"display", "reader", "rectify", "gpu", "dataset", "qr", "dev"}
+    assert "opencv-python-headless" in " ".join(extras["rectify"])
+    assert "opencv-python-headless" not in deps
     display = " ".join(extras["display"])
     for pkg in ("rerun-sdk", "av", "aiohttp", "zeroconf"):
         assert pkg in display, f"{pkg} should live in the display extra"
@@ -430,7 +433,7 @@ def test_pyproject_declares_console_script_and_display_extra() -> None:
             f"the {extra!r} extra decodes video, so it must pin av itself")
     # Nothing that is already a default dependency may ALSO be gated behind an
     # extra, or a plain install would look like it were missing something.
-    for extra in ("reader", "gpu", "dataset"):
+    for extra in ("reader", "rectify", "gpu", "dataset"):
         joined = " ".join(extras[extra])
         for pkg in ("mcap", "pyserial", "foxglove-sdk", "rerun-sdk", "aiohttp"):
             assert pkg not in joined, (
