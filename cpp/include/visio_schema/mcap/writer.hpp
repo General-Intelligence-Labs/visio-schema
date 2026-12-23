@@ -23,6 +23,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <deque>
 #include <vector>
@@ -243,6 +244,9 @@ class McapWriter {
   std::uint64_t part_open_retries() const;
 
  private:
+  friend class McapWriterEndpoint;
+  using PaceSlice =
+      std::function<void(std::chrono::steady_clock::time_point)>;
   class CloexecFileWriter;
   struct Pending { Channel channel; Message msg; std::size_t bytes; };
   void WriteRecord(const Channel& channel, const RecordedMessage& msg);
@@ -332,6 +336,8 @@ class McapWriter {
   // a later `umount` (and thus the "format SD card" command) fail with EBUSY.
   // Declared before writer_ so it is destroyed *after* it: ~McapWriter()/close()
   // flush through this writable on teardown.
+  // Parts borrow this hook, including the one opened before worker setup.
+  PaceSlice pace_slice_;
   std::unique_ptr<CloexecFileWriter> file_;
   std::unique_ptr<::mcap::McapWriter> writer_;
   bool closed_ = false;
