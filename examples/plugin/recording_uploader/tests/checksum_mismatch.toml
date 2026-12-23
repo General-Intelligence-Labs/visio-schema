@@ -1,0 +1,53 @@
+# Scenario: the store accepts a file (200) but its checksum is not the
+# digest of what was sent, so the bytes changed on the way. The plugin does
+# not count the file as uploaded: it logs the mismatch, carries on with the
+# other files, and sends this one again at the next rescan, 30 s later.
+#
+# receiver.toml explains the scenario format and the fixture card;
+# docs/plugin/debugging.md lists every key.
+
+description = "a part whose store checksum differs is sent again after the backoff"
+
+# Long enough for the 30 s rescan timer to fire and the resend to finish.
+duration_ms = 40000
+
+[settings]
+endpoint = "http://192.168.1.10:8000"
+
+[input]
+recordings = "fixtures/recordings"
+
+# The first PUT of the first file gets an ETag of all zeros, which is not
+# its MD5. `times = 1`: this stub answers once; the next one answers the
+# resend correctly.
+[[http]]
+method = "PUT"
+url = "http://192.168.1.10:8000/session_00001/part_0000.mcap"
+status = 200
+headers = { ETag = '"00000000000000000000000000000000"' }
+times = 1
+
+[[http]]
+method = "PUT"
+url = "http://192.168.1.10:8000/session_00001/part_0000.mcap"
+status = 200
+headers = { ETag = '"d72d100e228b29cf999aed5ba0cf9fe1"' }
+
+[[http]]
+method = "PUT"
+url = "http://192.168.1.10:8000/session_00001/session.json"
+status = 200
+headers = { ETag = '"8d9a00789aa644d2a408f0f919d2cf38"' }
+
+[[http]]
+method = "PUT"
+url = "http://192.168.1.10:8000/session_00002/part_0000.mcap"
+status = 200
+headers = { ETag = '"c93742ba20c6112da341686faef30c78"' }
+
+# The first file, the two others, and the first file again (after the
+# rescan). The log line is "<file>: the store's checksum differs from what
+# was sent".
+[expect]
+http = ["PUT http://192.168.1.10:8000/session_00001/part_0000.mcap", "PUT http://192.168.1.10:8000/session_00001/session.json", "PUT http://192.168.1.10:8000/session_00002/part_0000.mcap", "PUT http://192.168.1.10:8000/session_00001/part_0000.mcap"]
+logs = ["checksum differs"]

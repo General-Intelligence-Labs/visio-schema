@@ -24,7 +24,7 @@ def _err(errs: list, where: str | None, key: str, **params: object) -> None:
 
 def over_byte_limit(value: str, max_bytes: int) -> int | None:
     """`value`'s UTF-8 byte length if it overruns the device's decode buffer,
-    else None. See DEVICE_MAX_SIZE for why an overrun is fatal, not truncating.
+    else None. See payload._usable_bytes for why an overrun is fatal, not truncating.
     One home so the validator and the interactive prompt cannot disagree."""
     nbytes = len(value.encode("utf-8"))
     return nbytes if nbytes > max_bytes else None

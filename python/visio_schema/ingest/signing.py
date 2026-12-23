@@ -14,6 +14,8 @@ here rather than signed, so that ambiguity can never reach a signature.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import hmac
 from collections.abc import Mapping, Sequence
@@ -58,7 +60,8 @@ class ManifestEntry:
 
     name: str
     size: int
-    md5: str
+    md5: str = ""
+    crc64nvme: str | None = None
 
 
 def require_device_secret(secret: bytes) -> bytes:
@@ -109,9 +112,7 @@ def request_string_to_sign(
 
 
 def _hmac_hex(secret: bytes, text: str) -> str:
-    return hmac.new(
-        require_device_secret(secret), text.encode(), hashlib.sha256
-    ).hexdigest()
+    return hmac.new(require_device_secret(secret), text.encode(), hashlib.sha256).hexdigest()
 
 
 def request_signature(
@@ -150,23 +151,36 @@ def initiate_reply_signature(
     Binds the reply to the request's own `X-Visio-Date`, so a recorded reply
     cannot be replayed to a later request.
     """
-    text = "\n".join(
-        (_UPLOAD_LABEL, device_id, request_date, body_sha256_hex(reply_body))
-    )
+    text = "\n".join((_UPLOAD_LABEL, device_id, request_date, body_sha256_hex(reply_body)))
     return _hmac_hex(secret, text)
 
 
 def manifest_lines(parts: Sequence[ManifestEntry]) -> str:
-    """The text `content_digest` hashes: one `name:size:md5\\n` line per
-    part, ordered by the name's UTF-8 bytes (not by the whole line, which
-    would put `a2` before `a`)."""
+    """The text `content_digest` hashes: one `name:size:md5\\n` line per part.
+
+    A declared CRC64/NVME appends `:CRC64NVME:<canonical Base64>` before the
+    newline. Lines are ordered by the name's UTF-8 bytes (not by the whole
+    line, which would put `a2` before `a`).
+    """
     for p in parts:
         if any(c in p.name for c in _NAME_RESERVED) or p.size < 0:
             raise ValueError(f"manifest entry {p.name!r} cannot be digested")
         if p.md5 and (len(p.md5) != 32 or any(c not in "0123456789abcdef" for c in p.md5)):
             raise ValueError(f"manifest entry {p.name!r} has an invalid MD5")
+        if p.crc64nvme is not None:
+            try:
+                checksum = base64.b64decode(p.crc64nvme, validate=True)
+            except (ValueError, binascii.Error) as exc:
+                raise ValueError("invalid CRC64NVME encoding") from exc
+            if len(checksum) != 8 or base64.b64encode(checksum).decode() != p.crc64nvme:
+                raise ValueError("CRC64NVME must be canonical Base64 of 8 bytes")
     ordered = sorted(parts, key=lambda p: p.name.encode())
-    return "".join(f"{p.name}:{p.size}:{p.md5}\n" for p in ordered)
+    return "".join(
+        f"{p.name}:{p.size}:{p.md5}"
+        + (f":CRC64NVME:{p.crc64nvme}" if p.crc64nvme is not None else "")
+        + "\n"
+        for p in ordered
+    )
 
 
 def content_digest(parts: Sequence[ManifestEntry]) -> str:
@@ -183,9 +197,7 @@ def session_receipt(
     content_digest: str,
 ) -> str:
     """The `receipt` of a committed session: the client's licence to delete."""
-    text = "\n".join(
-        (_COMMIT_LABEL, device_id, upload_id, session_key, content_digest)
-    )
+    text = "\n".join((_COMMIT_LABEL, device_id, upload_id, session_key, content_digest))
     return _hmac_hex(secret, text)
 
 

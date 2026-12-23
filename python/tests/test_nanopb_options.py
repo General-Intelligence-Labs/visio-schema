@@ -9,15 +9,17 @@ and hid it. The invariants below are the ones stated in that file's comments;
 this is what makes them true rather than aspirational.
 
 buf never reads this file (`make lint`/`make breaking` are proto operations), so
-without these tests the caps are pinned by nothing that CI runs. The companion app
-carries its own copy of the storage caps and cross-checks it against this file,
-but only when the sibling checkout is present — which its CI does not do.
+without these tests the caps are pinned by nothing that CI runs.
+
+The numbers are read through visio_schema.wire.nanopb_bounds, the options file
+as a module (tests/test_nanopb_bounds.py holds the two equal). Every client
+cap in this package is derived from that module, so what is tested here is
+the options file's own consistency, not a copy of a number.
 """
 from __future__ import annotations
 
 import json
 import math
-import re
 from pathlib import Path
 
 import pytest
@@ -25,8 +27,7 @@ import pytest
 from visio_schema.ingest import authorization_header
 from visio_schema.ingest.seal import NONCE_LEN, TAG_LEN
 from visio_schema.ingest.signing import SESSION_KEY_HEX_LEN
-
-_OPTIONS = Path(__file__).resolve().parents[2] / "proto" / "nanopb.options"
+from visio_schema.wire.nanopb_bounds import NANOPB_MAX_COUNT, NANOPB_MAX_SIZE
 
 _PREFIX = "visio_schema.v1.control."
 
@@ -34,23 +35,11 @@ _PREFIX = "visio_schema.v1.control."
 _TENCENT_SECRET_ID_LEN = 36
 
 
-def _max_sizes() -> dict[str, int]:
-    """Every `<message>.<field> max_size:N` in the file, keyed `Message.field`."""
-    out: dict[str, int] = {}
-    for line in _OPTIONS.read_text().splitlines():
-        line = line.strip()
-        if not line.startswith(_PREFIX):
-            continue
-        m = re.match(r"(\S+)\s+.*max_size:(\d+)", line)
-        if m:
-            out[m.group(1)[len(_PREFIX) :]] = int(m.group(2))
-    return out
-
-
 @pytest.fixture(scope="module")
 def sizes() -> dict[str, int]:
-    caps = _max_sizes()
-    assert caps, f"parsed no max_size entries from {_OPTIONS}"
+    """The control messages' max_size, keyed `Message.field`."""
+    caps = {k[len(_PREFIX):]: n for k, n in NANOPB_MAX_SIZE.items() if k.startswith(_PREFIX)}
+    assert caps, "nanopb_bounds has no control max_size entries"
     return caps
 
 
@@ -81,20 +70,6 @@ def test_device_state_can_report_the_destination_hint(sizes: dict[str, int]) -> 
 def test_access_key_id_fits_a_tencent_secret_id(sizes: dict[str, int]) -> None:
     # max_size counts the NUL, so the usable length is one less.
     assert sizes["SetStorage.access_key_id"] - 1 >= _TENCENT_SECRET_ID_LEN
-
-
-# The QR generator refuses to print a field longer than the device can decode,
-# using its own copy of these caps (DEVICE_MAX_SIZE). It is the same number in
-# two files, and only this test stops them drifting — at which point the
-# generator would print a code every device silently discards, exactly the
-# capturer=64-bytes bug that motivated the check.
-def test_generator_field_caps_match_the_options(sizes: dict[str, int]) -> None:
-    from visio_schema.settings_qr.payload import DEVICE_MAX_SIZE
-
-    for field, cap in DEVICE_MAX_SIZE.items():
-        assert sizes[field] == cap, (
-            f"{field} max_size:{sizes.get(field)} != DEVICE_MAX_SIZE ({cap})"
-        )
 
 
 # A string OR bytes field with no max_size becomes a pb_callback_t, which the
@@ -137,22 +112,6 @@ def test_every_inbound_field_is_sized(sizes: dict[str, int]) -> None:
 # largest body the generator can actually emit and checks it fits. A cap set
 # too low does not truncate — nanopb fails the whole decode, so the device
 # discards the Command and answers nothing, exactly the Tencent failure above.
-def test_sealed_cap_matches_the_generators_enforced_bound(
-        sizes: dict[str, int]) -> None:
-    """The generator refuses to emit an envelope over SEALED_MAX_BYTES. That
-    constant and these caps are the same number in two files, and nothing but
-    this test stops them drifting — at which point the generator would happily
-    print a QR that every device silently discards."""
-    from visio_schema.settings_qr.payload import SEALED_MAX_BYTES
-
-    for field in ("SetStorage.sealed", "TestStorage.sealed",
-                  "SetRecordingKey.sealed"):
-        assert sizes[field] == SEALED_MAX_BYTES, (
-            f"{field} max_size:{sizes[field]} != payload.SEALED_MAX_BYTES "
-            f"({SEALED_MAX_BYTES})"
-        )
-
-
 def test_a_realistic_worst_case_envelope_fits_the_cap(
         sizes: dict[str, int]) -> None:
     """A full body — the longest secret SetStorage accepts, both recording
@@ -198,18 +157,8 @@ _GENERATED_HEADER = (
 )
 
 
-def _max_counts() -> dict[str, int]:
-    """Every `<full.field> max_count:N` in the file, keyed by full field path."""
-    out: dict[str, int] = {}
-    for line in _OPTIONS.read_text().splitlines():
-        m = re.match(r"(\S+)\s+.*max_count:(\d+)", line.strip())
-        if m:
-            out[m.group(1)] = int(m.group(2))
-    return out
-
-
 def test_system_health_camera_temps_is_bounded() -> None:
-    counts = _max_counts()
+    counts = NANOPB_MAX_COUNT
     field = "visio_schema.v1.sensor.SystemHealth.camera_temps"
     assert field in counts, (
         f"{field} has no max_count — the repeated field becomes pb_callback_t "
@@ -230,7 +179,7 @@ def test_camera_temps_bound_reached_the_generated_header() -> None:
     reads the generator's own output rather than trusting the option line.
     """
     header = _GENERATED_HEADER.read_text()
-    want = _max_counts()["visio_schema.v1.sensor.SystemHealth.camera_temps"]
+    want = NANOPB_MAX_COUNT["visio_schema.v1.sensor.SystemHealth.camera_temps"]
     assert f"camera_temps[{want}]" in header
     assert "pb_size_t camera_temps_count;" in header
     assert "STATIC,   REPEATED, MESSAGE,  camera_temps" in header
@@ -286,12 +235,3 @@ def test_ingest_authorization_fits_the_longest_key_id(sizes: dict[str, int]) -> 
     longest = authorization_header(
         "k" * (sizes["SetStorage.access_key_id"] - 1), "0" * 64)
     assert len(longest) <= sizes["IngestSignature.authorization"] - 1
-
-
-def test_camera_sensor_model_capacity(sizes: dict[str, int]) -> None:
-    for model in ("sc235hai", "ar0235", "ar0234"):
-        assert len(model) < sizes["CameraSensor.sensor_model"]
-    assert re.search(
-        r"DeviceState\.camera_sensors\s+max_count:8\b",
-        _OPTIONS.read_text(),
-    )

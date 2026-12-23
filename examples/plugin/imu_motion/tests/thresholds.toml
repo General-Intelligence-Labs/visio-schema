@@ -1,0 +1,21 @@
+# The same recording as turn.toml, with a setting changed: the thresholds are
+# settings, and a scenario sets them the way a user would from the phone.
+description = "a threshold above the turn's speed sees no movement"
+
+# /config/moving_rad_s holds "5" instead of the manifest's default "0.5".
+# Settings are strings, as in the manifest. The head turns at 2 rad/s, so its
+# smoothed speed never gets above 5: no movement starts.
+[settings]
+moving_rad_s = "5"
+
+[input]
+mcap = "fixtures/turn.mcap"
+
+[expect]
+# The rates are still published: thresholds only decide the motion events.
+published = { "head/angular_rate" = 90 }
+# visio_init logs "imu_motion: 0 movements so far on <day>": /data starts
+# empty in every scenario, so the count is 0.
+logs = ["0 movements so far"]
+# And no line says "moving": no motion event, no "head moving" log.
+logs_absent = ["moving"]

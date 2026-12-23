@@ -1,0 +1,36 @@
+// The recording_uploader example's status topic, carried in the package's
+// descriptors.
+//
+// A plugin may publish a message type of its own. plugin.toml lists this file
+// under [build] protos, so the build puts its descriptor in the package; the
+// device announces /<device>/plugin/uploader/status with it, and the phone
+// app, Foxglove and anyone reading a recording decode it without this file.
+// The plugin is built with nanopb off, so no C bindings are generated:
+// main.c's publish_status() writes the fields by number with visio_pb.h,
+// which is why the numbers below must not change.
+//
+// The package is the plugin's reverse-DNS id, so the full name,
+// com.gilabs.example.recording_uploader.UploaderStatus, cannot collide with
+// another plugin's or visio-schema's. It is the schema_name in plugin.toml and
+// in main.c's visio_output_str call.
+syntax = "proto3";
+
+package com.gilabs.example.recording_uploader;
+
+// Published after every change: a part started or finished, a recording
+// started or stopped, and once a second while CaptureState arrives.
+message UploaderStatus {
+  enum State {
+    STATE_IDLE = 0;       // nothing to send, or no endpoint set
+    STATE_UPLOADING = 1;  // a part is in flight
+    STATE_PAUSED = 2;     // the device is recording
+    STATE_ERROR = 3;      // parts wait for a retry; see last_error
+  }
+  State state = 1;
+  string current = 2;       // the part in flight, "<session>/<file>"
+  uint32 parts_done = 3;    // since the plugin started
+  uint32 parts_pending = 4; // on the card and not yet confirmed by the store
+  uint64 bytes_done = 5;    // since the plugin started
+  uint32 rate_kib_s = 6;    // the last part's
+  string last_error = 7;    // "<session>/<file>: <why>"; empty after a success
+}

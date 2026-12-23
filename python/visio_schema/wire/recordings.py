@@ -21,6 +21,7 @@ from collections.abc import Callable
 from typing import NamedTuple
 
 from visio_schema.v1.control import command_pb2, command_result_pb2
+from visio_schema.wire.nanopb_bounds import NANOPB_MAX_SIZE
 
 __all__ = [
     "COMMAND_TIMEOUT_S",
@@ -64,11 +65,12 @@ MAX_OPENS_WITHOUT_PROGRESS = 5
 #: exit. The C++ and TS twins spell the same tuple.
 PULL_QUIESCE_RULES = ("**/camera/*", "**/imu/*/raw", "**/imu/*/quat", "**/audio/*")
 
-#: Session names, file names and cursors are all capped at 63 UTF-8 bytes
-#: (nanopb.options max_size:64). An oversized string does not truncate on the
-#: device, it fails the whole decode and the device answers nothing, so the cap
-#: is enforced here before anything is sent.
-MAX_NAME_BYTES = 63
+#: Session names, file names and cursors share one cap, in UTF-8 bytes: their
+#: nanopb.options max_size less the NUL (tests/test_nanopb_options.py holds the
+#: fields equal). An oversized string does not truncate on the device, it fails
+#: the whole decode and the device answers nothing, so the cap is enforced here
+#: before anything is sent.
+MAX_NAME_BYTES = NANOPB_MAX_SIZE["visio_schema.v1.control.ListRecordings.session_name"] - 1
 
 _RECV_BUFFER_BYTES = 1 << 20
 

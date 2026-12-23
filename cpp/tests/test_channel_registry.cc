@@ -58,6 +58,38 @@ TEST(ChannelRegistry, DeclareCannotBorrowALearnedTopicsId) {
   EXPECT_TRUE(r.OwnChannels().empty());
 }
 
+TEST(ChannelRegistry, DeclareAtTakesBackOnlyAFreedId) {
+  // An output that comes back unchanged re-takes the id it had, so listeners
+  // that learned it keep it. Only an id that was handed out and is free again.
+  ChannelRegistry r("dev");
+  const std::uint32_t a = r.Declare("/dev/a", "S");
+  const std::uint32_t b = r.Declare("/dev/b", "S");
+  r.Forget({a});
+  ChannelRegistry::DeviceView v;
+  ASSERT_TRUE(ChannelRegistry::Decode(r.SelfInfo(), &v));  // primes the cache
+  ASSERT_EQ(v.channels.size(), 1u);
+
+  const auto at = [](std::uint32_t id, const char* topic) {
+    Channel c;
+    c.id = id;
+    c.topic = topic;
+    c.schema_name = "S";
+    return c;
+  };
+  EXPECT_FALSE(r.DeclareAt(at(b, "/dev/c")));            // in use
+  EXPECT_FALSE(r.DeclareAt(at(a, "/dev/b")));            // topic mapped
+  EXPECT_FALSE(r.DeclareAt(at(b + 1, "/dev/c")));        // never allocated
+  EXPECT_FALSE(r.DeclareAt(at(kDeviceInfo, "/dev/c")));  // a control id
+  EXPECT_FALSE(r.LocalIdFor("/dev/c").has_value());
+
+  ASSERT_TRUE(r.DeclareAt(at(a, "/dev/a")));
+  EXPECT_EQ(r.LocalIdFor("/dev/a"), a);
+  EXPECT_TRUE(r.IsOwnOutput(a));
+  ASSERT_TRUE(ChannelRegistry::Decode(r.SelfInfo(), &v));
+  EXPECT_EQ(v.channels.size(), 2u);
+  EXPECT_EQ(r.Declare("/dev/d", "S"), b + 1);  // the counter never moved back
+}
+
 TEST(ChannelRegistry, LearnByIdAndResolve) {
   ChannelRegistry r;
   r.Learn(MakeChannel(16, "/c/imu/0/raw"));

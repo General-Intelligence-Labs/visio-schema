@@ -44,13 +44,14 @@ McapWriterEndpoint::McapWriterEndpoint(
     std::optional<RecordingKey> recording_key, McapReadbackOptions readback,
     std::shared_ptr<WriterStorage> storage,
     std::chrono::milliseconds checkpoint_interval,
-    std::optional<McapRotationPolicy> rotation_policy)
+    std::optional<McapRotationPolicy> rotation_policy, McapWritePacing pacing)
     : resolve_(std::move(resolve)),
       writer_(std::make_unique<visio_schema::mcap::McapWriter>(
           path, max_bytes, max_duration_s, rotate_on_keyframe, pair_guard_ns,
           sync_span_bytes, std::move(recording_key), std::move(readback),
           std::move(storage), checkpoint_interval, rotation_policy)),
       policy_(policy),
+      pacing_(pacing),
       arena_(ArenaCapacity(policy), kArenaChunkBytes, kArenaResidentChunks) {
   if (rotation_policy) {
     freeze_video_membership_ = true;
@@ -61,6 +62,8 @@ McapWriterEndpoint::McapWriterEndpoint(
   // thread — so it lands in the file ahead of any message, no locking needed.
   if (!metadata.empty())
     writer_->SetMetadata("visio.capture", std::move(metadata));
+  if (pacing_.slice_interval.count() > 0 && pacing_.backlog_bytes)
+    writer_->pace_slice_ = [this](auto start) { PaceSlice(start); };
 }
 
 bool McapWriterEndpoint::CrossedLogThreshold(std::uint64_t prev,
@@ -138,7 +141,7 @@ McapWriterEndpoint::Enqueue(const Message& msg) {
     return SendResult::Unsupported;
 
   const std::size_t len = msg.payload.size();
-  bool was_empty = false;
+  bool wake_writer = false;
   {
     std::unique_lock<std::mutex> lk(mu_);
     if (reclaim_in_flight_ && len > 0 && len <= kArenaChunkBytes) {
@@ -178,14 +181,15 @@ McapWriterEndpoint::Enqueue(const Message& msg) {
     // question and pending_bytes() is where it is answered honestly.
     if (queue_bytes_ > stat_max_pending_bytes_.load(std::memory_order_relaxed))
       stat_max_pending_bytes_.store(queue_bytes_, std::memory_order_relaxed);
-    was_empty = before == 0;
+    wake_writer = before == 0;
+    if (wake_queue_bytes_ && queue_bytes_ >= wake_queue_bytes_) {
+      wake_queue_bytes_ = 0;
+      wake_writer = true;
+    }
   }
-  // Signal only the empty→non-empty edge: the writer swaps the WHOLE queue
-  // per wake and its wait predicate re-checks emptiness under the lock, so
-  // while the queue is non-empty it is either draining or about to re-check —
-  // never blocked. Per-message notify_one was ~590 futex signals/s while
-  // recording, for a writer that wakes a handful of times a second.
-  if (was_empty) cv_.notify_one();
+  // Signal only on empty→non-empty or crossing a paced wait's high water
+  // mark. Per-message notify_one was ~590 futex signals/s while recording.
+  if (wake_writer) cv_.notify_one();
   return SendResult::Accepted;
 }
 
@@ -297,9 +301,10 @@ void McapWriterEndpoint::DrainBatch(std::deque<Entry> &batch) {
     if (e.channel) {
       const RecordedMessage m{e.timestamp, e.seq, e.keyframe, PayloadOf(e),
                               e.sync_point};
+      paced_ = {};
       const std::uint64_t t0 = SteadyNs();
       writer_->Write(*e.channel, m);
-      const std::uint64_t dt = SteadyNs() - t0;
+      const std::uint64_t dt = SteadyNs() - t0 - paced_.count();
       stat_writes_.fetch_add(1, std::memory_order_relaxed);
       stat_blocked_ns_.fetch_add(dt, std::memory_order_relaxed);
       std::uint64_t cur = stat_max_block_ns_.load(std::memory_order_relaxed);
@@ -346,6 +351,10 @@ std::size_t McapWriterEndpoint::pending_frames() const {
 
 std::size_t McapWriterEndpoint::pending_bytes() const {
   std::lock_guard<std::mutex> lk(mu_);
+  return PendingBytesLocked();
+}
+
+std::size_t McapWriterEndpoint::PendingBytesLocked() const {
   return queue_bytes_ +
          static_cast<std::size_t>(
              inflight_bytes_.load(std::memory_order_relaxed)) +

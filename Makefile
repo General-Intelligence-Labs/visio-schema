@@ -5,8 +5,9 @@
 #   make breaking  - check for wire-breaking changes vs main (skipped if
 #                    main doesn't exist yet, e.g. before first commit/push)
 #   make gen       - lint, then generate Python (full-protobuf) + C++ (nanopb)
-#   make gen-ts    - the npm package's TypeScript bindings (node; outside `gen`)
 #                    bindings IN-PACKAGE (python/visio_schema + cpp/generated_nanopb)
+#   make gen-ts    - the npm package's TypeScript bindings (node; outside `gen`)
+#   make ts-drift  - gen-ts, then fail if the committed TS bindings changed
 #   make test      - codegen sanity check: import every generated Python module
 #   make pytest    - run the Python codec tests (python/tests)
 #   make cpp       - build + run the C++ codec tests (cpp/)
@@ -40,13 +41,14 @@ NANOPB_OPTIONS := proto/nanopb.options
 NANOPB_WKT_INC := third_party/nanopb/generator/proto
 FOXGLOVE_PROTO := third_party/foxglove-sdk/schemas/proto
 
-.PHONY: lint breaking gen gen-ts ts-build ts-check ts-test test pytest tools-test cpp wheel sdist dist clean help
+.PHONY: lint breaking gen gen-ts ts-drift ts-build ts-check ts-test test pytest tools-test cpp plugin-host wheel sdist dist clean help
 
 help:
 	@echo "make lint      - lint protos"
 	@echo "make breaking  - check for wire-breaking changes vs main"
 	@echo "make gen       - lint, then regenerate python/visio_schema + cpp/generated_nanopb bindings"
 	@echo "make gen-ts    - regenerate the npm package's TS bindings (needs node; NOT in the gen chain)"
+	@echo "make ts-drift  - gen-ts, then fail if ts/src/gen differs from what is committed (CI runs it)"
 	@echo "make ts-check  - type-check the npm package"
 	@echo "make ts-build  - build the npm package into ts/dist"
 	@echo "make ts-test   - replay the golden corpus through the TS driver"
@@ -54,6 +56,7 @@ help:
 	@echo "make pytest    - run the Python codec tests (python/tests)"
 	@echo "make tools-test - run the standalone tools' tests (tools/)"
 	@echo "make cpp       - build + run the C++ codec tests (cpp/)"
+	@echo "make plugin-host - build libvisio_plugin_host (the plugin SDK's host runner) into cpp/build/plugin-host"
 	@echo "make wheel     - build the combined visio-schema wheel (gen + codec)"
 	@echo "make sdist     - build the source distribution (sdist)"
 	@echo "make dist      - build sdist + wheel (PyPI artifacts) into dist/"
@@ -129,6 +132,16 @@ $(TS_DIR)/node_modules:
 
 gen-ts: $(TS_DIR)/node_modules
 	cd $(TS_DIR) && npm run gen
+
+# ts/src/gen is COMMITTED -- consumers resolve this package straight out of the
+# repo -- so unlike the Python and C++ trees it can lag proto/ and
+# nanopb.options. This is the check CI runs; run it after changing either.
+# `git status`, not `git diff`: a new proto's bindings arrive untracked.
+ts-drift: gen-ts
+	@drift=$$(git status --porcelain -- ts/src/gen); [ -z "$$drift" ] || { \
+	  printf '%s\n' "$$drift"; \
+	  echo 'ts-drift: ts/src/gen differs from the commit; commit what gen-ts wrote'; \
+	  exit 1; }
 
 ts-check: $(TS_DIR)/node_modules
 	cd $(TS_DIR) && npm run type-check
@@ -216,6 +229,9 @@ gen: lint
 	# writer / DeviceInfo announce reads these precomputed bytes. Built host-side
 	# where full libprotobuf exists.
 	$(PYTHON) scripts/gen_schema_blobs.py $(NANOPB_GEN)
+	# ---- Python: nanopb.options' max_size / max_count per field, so a client
+	# keeps a field inside the device's decode buffer without a copied number.
+	$(PYTHON) scripts/gen_nanopb_bounds.py --python $(PY_PKG)/visio_schema/wire/nanopb_bounds.py
 
 test: gen
 	@$(PYTHON) tests/test_imports.py
@@ -247,6 +263,12 @@ cpp: gen
 	cmake --build cpp/build -j
 	ctest --test-dir cpp/build --output-on-failure
 
+# The plugin host core as the shared library the SDK's host runner loads
+# (visio_schema/plugin/host.py looks here in a checkout). Needs only WAMR.
+plugin-host:
+	cmake -S cpp/src/plugin -B cpp/build/plugin-host -DCMAKE_BUILD_TYPE=Release
+	cmake --build cpp/build/plugin-host -j --target visio_plugin_host
+
 # One distributable wheel straight from the package tree (generated bindings
 # + hand-written codec already live together under python/visio_schema).
 wheel: gen
@@ -276,3 +298,4 @@ clean:
 	rm -rf $(NANOPB_GEN) cpp/build examples/cpp/build dist build
 	find $(PY_PKG)/visio_schema \( -name '*_pb2.py' -o -name '*_pb2.pyi' \) -delete
 	rm -rf $(PY_PKG)/visio_schema/foxglove
+	rm -f $(PY_PKG)/visio_schema/wire/nanopb_bounds.py

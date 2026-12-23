@@ -6,6 +6,60 @@ bump the MINOR version.
 
 ## Unreleased
 
+### Fan speed telemetry
+
+Add optional `SystemHealth.fan_rpm` telemetry. A present zero is a valid
+tachometer reading.
+
+### Ingest API: CRC-64/NVME for Cloudflare R2
+
+[R2 file declarations](docs/protocol/ingest-api-r2.md) now support
+`crc64nvme` without `md5` for recordings and `session.json`, including
+single PUTs. Services must support this format before clients use it.
+
+- Verify size and full-object CRC-64/NVME for files that declare it.
+  A multipart `ETag` is not a file checksum.
+- A recording file with `crc64nvme` appends `:CRC64NVME:<crc64nvme>` to
+  its `content_digest` line. Keep the MD5 field empty when omitted.
+  Existing receipts and the rules for other stores remain valid.
+- R2 credentials require object read and write access within the assigned
+  folder ([Ingest API](docs/protocol/ingest-api.md) §4.4).
+- `visio_schema.ingest.ManifestEntry` gains `crc64nvme`. The C++ codec's
+  `wire/codec/crc64.hpp` gains `Crc64NvmeUpdate` beside `Crc64EcmaUpdate`.
+
+### Plugins (ABI 0, preview)
+
+A device can run one user-installed WebAssembly plugin, with the phone app's
+rights: it reads topics, publishes its own, sends commands, makes HTTP(S)
+requests, reads and deletes recordings, plays its own sounds and may own the
+recording switch.
+
+- Wire: `control/plugin.proto` with `PluginCommand` (`Command.plugin`, tag 58:
+  install by BEGIN / WRITE / COMMIT, remove, enable, disable, configure,
+  describe), `PluginState` with its limits and counters
+  (`DeviceState.plugin`, tag 60) and `PluginDescription`
+  (`CommandResult.plugin_description`, tag 17). Older firmware omits
+  `DeviceState.plugin`, which is how a client tells it has no plugin
+  support; older clients ignore all of it. See
+  [docs/protocol/plugins.md](docs/protocol/plugins.md).
+- The plugin ABI: `plugin/abi.proto` (events, error codes, HTTP, digests) and
+  `plugin/manifest.proto` (the manifest and the `.vplugin` package). ABI 0 is
+  a preview and may still change; ABI 1 will be frozen.
+- The plugin SDK in the Python package (`visio_schema.plugin`): the
+  `visio-plugin` command (`new`, `toolchain`, `build`, `test`, `inspect`, and
+  `status` / `install` / `remove` / `enable` / `disable` / `configure` /
+  `logs` against a device), the C headers (`visio_plugin.h`, `visio_pb.h`,
+  `visio_sha256.h`), the board limit profiles, and the host test runner that
+  checks and tests every plugin per board at build time.
+- `libvisio_plugin_host` (`cpp/src/plugin`, `make plugin-host`): the plugin
+  runtime core, on WAMR 2.4.6 with an exact instruction meter, shared by the
+  device firmware and the host test runner. Not yet in the published wheels:
+  build it from a checkout.
+- Three examples under `examples/plugin/`: `imu_motion`, `record_gate`,
+  `recording_uploader`.
+
+Docs: [docs/plugin/](docs/plugin/README.md).
+
 ### Ingest API: optional upload reports
 
 Add `POST /v1/uploads/{upload_id}/report` to the Ingest API
@@ -36,18 +90,6 @@ A head publishes a USB tactile glove under `/glove_<side>/tactile/0` with an
 `APPROXIMATE` layout. `visio-display` now draws APPROXIMATE and MEASURED tactile
 layouts at their own coordinates instead of reshaping them as a JQ grid. No
 message changes.
-
-### Ingest API: optional upload reports
-
-Add `POST /v1/uploads/{upload_id}/report` to the Ingest API
-([`docs/protocol/ingest-api.md`](docs/protocol/ingest-api.md) §4.7): a rig
-holding an upload reports every 60 seconds while it has a backlog, after each
-failed or interrupted attempt, and once when it has caught up. It reports state
-and reason, progress, attempt counts, the Wi-Fi link, live-stream viewers, and
-its last 32 failures. Optional on both sides and advisory: the rig ignores the
-reply and stops reporting to a service that answers `404`, `405` or `501`; the
-service must not let a report change an upload. Existing services and rigs are
-unaffected.
 
 ### SD startup and insertion status
 

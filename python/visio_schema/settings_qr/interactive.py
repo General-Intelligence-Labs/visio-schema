@@ -62,7 +62,7 @@ def _ask_int(prompt: str, default: str, lo: int, hi: int) -> int:
 def _warn_if_too_long(value: str, max_bytes: int) -> bool:
     """Print a translated notice and return True when `value` overruns the
     device byte buffer (a fix-it-now prompt instead of a scan-time timeout on
-    the rig — see payload.DEVICE_MAX_SIZE)."""
+    the rig — see payload._usable_bytes)."""
     over = over_byte_limit(value, max_bytes)
     if over is None:
         return False

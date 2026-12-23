@@ -1,0 +1,120 @@
+// visio_schema/v1/plugin/manifest.proto
+//
+// A plugin package (.vplugin) and the manifest inside it. A plugin is a
+// WebAssembly module a user installs on a device; what it is and may do is
+// documented in docs/plugin/, how it is installed in docs/protocol/plugins.md.
+
+syntax = "proto3";
+
+package visio_schema.v1.plugin;
+
+// What a plugin is and may do. The device enforces every field, and a client
+// shows them to the user before install. Developers write it as plugin.toml;
+// `visio-plugin build` compiles it into the package.
+message PluginManifest {
+  // Reverse-DNS, lowercase: at least two labels of [a-z0-9-] joined by '.',
+  // at most 64 characters, e.g. "com.example.motion". Packages with the same
+  // id are versions of one plugin: replacing one keeps the plugin's data.
+  string id = 1;
+  string name = 2;        // shown to users; at most 64 characters
+  string version = 3;     // semantic version, e.g. "1.4.0"
+  string author = 4;      // at most 64 characters
+  string description = 5; // at most 512 characters
+
+  // The ABI the module was built against (docs/plugin/abi.md); equal to the
+  // module's exported visio_abi_version. 0 is the unstable preview ABI.
+  uint32 abi_version = 6;
+
+  // A topic the plugin reads. The device delivers matching messages only.
+  message Subscription {
+    // Glob over the fully-qualified topic, with SetStreamPolicy.Rule's
+    // grammar: '*' matches one segment, '**' zero or more.
+    string topic = 1;
+    // At most this many messages per second, per stream. 0 = every message.
+    // Ignored for camera video, as in SetStreamPolicy.
+    uint32 max_rate_hz = 2;
+  }
+  repeated Subscription subscribe = 7;
+
+  // A topic the plugin publishes, recorded with the device's own streams.
+  message Output {
+    // Path below /<device>/plugin/: segments of [a-z0-9_], where a segment
+    // of '*' stands for any one segment the plugin names at run time, e.g.
+    // "rate/*" for one channel per source. At most 64 characters.
+    string topic = 1;
+    // The payload's message type: one from visio-schema or foxglove, or one
+    // described in PluginPackage.descriptors.
+    string schema_name = 2;
+  }
+  repeated Output outputs = 8;
+
+  // Whether the plugin makes HTTP(S) requests.
+  bool network = 9;
+
+  // What the plugin needs. Each is at most the device's PluginLimits value;
+  // a package that asks for more is refused at install.
+  message Resources {
+    uint32 memory_kb = 1;  // linear memory it may grow to
+    uint32 storage_kb = 2; // its /data quota
+  }
+  Resources resources = 10;
+
+  // A setting the user fills in, from a form a client builds from these.
+  message Setting {
+    enum Type {
+      TYPE_STRING = 0;
+      TYPE_URL = 1;     // an http:// or https:// URL
+      TYPE_NUMBER = 2;  // a decimal number
+      TYPE_BOOL = 3;    // "true" or "false"
+    }
+    string key = 1;   // [a-z0-9_], at most 32 characters
+    string label = 2; // at most 64 characters
+    Type type = 3;
+    // Write-only: the device never sends a secret's value back.
+    bool secret = 4;
+    string default_value = 5;
+    string description = 6; // at most 256 characters
+  }
+  repeated Setting settings = 11;
+
+  // Features this plugin cannot run without, beyond its ABI version. A device
+  // that does not list each one in PluginLimits.features refuses the package.
+  repeated string required_features = 12;
+
+  // The plugin decides what the recording switch does. While it runs, the
+  // device's recording switch and buttons, and the limb presses a hub maps to
+  // them, only publish their ButtonEvents on /<device>/button, as they always
+  // do: the configured start id (e.g. "recording_start") when the switch
+  // closes or a start button is pressed, the stop id when it opens or a stop
+  // button is pressed. The device starts and stops nothing, as while a phone
+  // holds the recording destination. The plugin subscribes to the button
+  // topic and records with start_recording and stop_recording. While the
+  // plugin is not running, the switch works as it does without one.
+  bool record_switch = 13;
+}
+
+// A .vplugin file is one of these, serialized. At most
+// PluginLimits.max_package_bytes, and never more than 2 MiB.
+message PluginPackage {
+  uint32 format = 1; // 1
+  PluginManifest manifest = 2;
+  bytes module = 3;  // the WebAssembly module (.wasm)
+  // A serialized google.protobuf.FileDescriptorSet with the schemas of the
+  // output types visio-schema and foxglove do not define, as
+  // DeviceInfo.Channel.schema carries them, so recordings stay
+  // self-describing. Empty when every output uses a known type.
+  bytes descriptors = 4;
+  // Reserved for package signing. Devices that do not check signatures
+  // ignore it.
+  bytes signature = 5;
+
+  // Sounds the plugin plays on the device's speaker with play_sound(), at
+  // the device's notice volume.
+  message Sound {
+    string name = 1; // [a-z0-9_], at most 32 characters
+    // A WAV of 16 kHz mono signed 16-bit PCM, like the device's own voice
+    // notices. All sounds together are at most PluginLimits.max_sound_bytes.
+    bytes wav = 2;
+  }
+  repeated Sound sounds = 6;
+}

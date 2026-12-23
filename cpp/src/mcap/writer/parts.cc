@@ -222,7 +222,8 @@ McapWriter::PartAttempt McapWriter::TryOpenPart(bool last) {
   if (readback_) readback_->BeginPart(p);
   auto fw = std::make_unique<CloexecFileWriter>(
       sync_span_bytes_, recording_key_ ? &*recording_key_ : nullptr,
-      readback_.get(), part_.get(), storage_, checkpoint_interval_);
+      readback_.get(), part_.get(), storage_, checkpoint_interval_,
+      pace_slice_);
   const auto opening = fw->open(p);
   if (opening.failure.error) {
     PartAttempt failed{opening.failure};

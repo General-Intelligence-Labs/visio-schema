@@ -15,6 +15,8 @@ _FILTER = _REPO / "scripts" / "breaking_waivers.py"
 
 _IMU = "proto/visio_schema/v1/calibration/imu.proto"
 _FRAME_INFO = "proto/visio_schema/v1/sensor/camera_frame_info.proto"
+_CAMERA = "visio_schema/v1/control/camera_sensor.proto"
+_STATE = "proto/visio_schema/v1/control/command_result.proto"
 
 
 def _err(path: str, message: str, type_: str = "FIELD_NO_DELETE") -> dict:
@@ -34,6 +36,79 @@ def _run(errors: list[dict]) -> subprocess.CompletedProcess:
 
 def test_empty_input_passes() -> None:
     assert _run([]).returncode == 0
+
+
+def _camera_errors() -> list[dict]:
+    return [
+        {
+            "type": "FILE_NO_DELETE",
+            "message": f'Previously present file "{_CAMERA}" was deleted.',
+        },
+        _err(_STATE, 'Previously present field "59" with name '
+             '"camera_sensors" on message "DeviceState" was deleted.'),
+    ]
+
+
+def test_camera_removal_is_waived() -> None:
+    result = _run(_camera_errors())
+    assert result.returncode == 0
+    assert "2 error(s) waived" in result.stdout
+    assert _CAMERA in result.stdout
+    assert "camera_sensors" in result.stdout
+
+
+def test_file_waiver_is_exact() -> None:
+    original = _camera_errors()[0]
+    for change in (
+        {"message": 'Previously present file "other.proto" was deleted.'},
+        {"message": original["message"] + " Different diagnostic."},
+        {"type": "PACKAGE_NO_DELETE"},
+        {"path": "proto/other.proto"},
+    ):
+        result = _run([dict(original, **change)])
+        assert result.returncode == 1, change
+        assert "un-waived" in result.stderr
+        assert "Traceback" not in result.stderr
+
+
+def test_file_waiver_accepts_known_path() -> None:
+    error = dict(_camera_errors()[0], path=f"proto/{_CAMERA}")
+    assert _run([error]).returncode == 0
+
+
+def test_camera_field_waiver_is_exact() -> None:
+    original = _camera_errors()[1]
+    for change in (
+        {"path": "proto/other.proto"},
+        {"type": "FIELD_SAME_TYPE"},
+        {"message": original["message"].replace('"59"', '"60"')},
+        {"message": original["message"].replace(
+            '"camera_sensors"', '"other"')},
+        {"message": original["message"].replace(
+            '"DeviceState"', '"OtherState"')},
+        {"message": original["message"] + " Another diagnostic."},
+        {"message": original["message"].replace("was deleted", "was changed")},
+    ):
+        result = _run([dict(original, **change)])
+        assert result.returncode == 1, change
+        assert "un-waived" in result.stderr
+
+
+def test_field_waiver_needs_path() -> None:
+    error = {k: v for k, v in _camera_errors()[1].items() if k != "path"}
+    result = _run([error])
+    assert result.returncode == 1
+    assert "un-waived" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_missing_path_still_reports_failure() -> None:
+    unknown = {"type": "NEW_RULE", "message": "Unrecognized diagnostic"}
+    result = _run([*_camera_errors(), unknown])
+    assert result.returncode == 1
+    assert "2 error(s) waived" in result.stdout
+    assert "Unrecognized diagnostic" in result.stderr
+    assert "Traceback" not in result.stderr
 
 
 def test_sanctioned_slim_is_waived() -> None:

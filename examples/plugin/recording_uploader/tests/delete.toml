@@ -1,0 +1,41 @@
+# Scenario: delete_uploaded_sessions = "true". Once the store has confirmed
+# every file of a session, the plugin deletes the session from the card
+# (rmdir of its directory under /recordings deletes the whole session, as
+# deleting it from the phone app does).
+#
+# receiver.toml explains the scenario format and the fixture card;
+# docs/plugin/debugging.md lists every key.
+
+description = "a session leaves the card once every part of it is in the store"
+
+# A bool setting is the text "true" or "false".
+[settings]
+endpoint = "http://192.168.1.10:8000"
+delete_uploaded_sessions = "true"
+
+[input]
+recordings = "fixtures/recordings"
+
+[[http]]
+method = "PUT"
+url = "http://192.168.1.10:8000/session_00001/part_0000.mcap"
+status = 200
+headers = { ETag = '"d72d100e228b29cf999aed5ba0cf9fe1"' }
+
+[[http]]
+method = "PUT"
+url = "http://192.168.1.10:8000/session_00001/session.json"
+status = 200
+headers = { ETag = '"8d9a00789aa644d2a408f0f919d2cf38"' }
+
+[[http]]
+method = "PUT"
+url = "http://192.168.1.10:8000/session_00002/part_0000.mcap"
+status = 200
+headers = { ETag = '"c93742ba20c6112da341686faef30c78"' }
+
+# `removed_sessions`: the sessions the plugin deleted from /recordings.
+# session_00001 goes after its second file, session_00002 after its only
+# one. (The emulated card is a copy; the fixture is untouched.)
+[expect]
+removed_sessions = ["session_00001", "session_00002"]

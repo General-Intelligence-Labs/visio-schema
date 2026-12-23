@@ -8,9 +8,15 @@
 # generated bindings and the hand-written codec are ONE package. `make gen`
 # then relocates the foxglove.* bindings under visio_schema.foxglove (see Makefile)
 # so they don't collide with the official `foxglove` SDK package.
+#
+# The plugins are PINNED. protoc stamps the minimum protobuf runtime into every
+# _pb2.py, so an unpinned plugin emits whatever buf released last, and every
+# venv still on the floor python/pyproject.toml declares (protobuf>=7.36) fails
+# at import. Keep plugin vNN at that floor's 7.NN: bump both together.
+# python/tests/test_buf_pin.py holds them equal.
 version: v2
 plugins:
-  - remote: buf.build/protocolbuffers/python
+  - remote: buf.build/protocolbuffers/python:v36.0
     out: python
-  - remote: buf.build/protocolbuffers/pyi
+  - remote: buf.build/protocolbuffers/pyi:v36.0
     out: python

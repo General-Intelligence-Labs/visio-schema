@@ -1,0 +1,48 @@
+# Scenario: an Aliyun OSS bucket. OSS speaks the S3 protocol, but the
+# checksum to compare is its x-oss-hash-crc64ecma header: the CRC-64/ECMA of
+# what it stored, as a decimal number. main.c recognises OSS by the
+# endpoint's host (aliyuncs.com), asks the runtime for a CRC-64 of the body,
+# and compares the two.
+#
+# receiver.toml explains the scenario format and the fixture card;
+# docs/plugin/debugging.md lists every key.
+
+description = "OSS: checked against x-oss-hash-crc64ecma"
+
+# Made-up credentials; the stubs do not check signatures.
+[settings]
+endpoint = "https://oss-cn-beijing.aliyuncs.com"
+bucket = "rigs"
+region = "cn-beijing"
+access_key = "id"
+secret_key = "secret"
+
+[input]
+recordings = "fixtures/recordings"
+
+# Each stub answers with the file's true CRC-64/ECMA, as OSS would. No
+# ETag: the plugin does not look at it for OSS.
+
+[[http]]
+method = "PUT"
+url = "https://rigs.oss-cn-beijing.aliyuncs.com/session_00001/part_0000.mcap"
+status = 200
+headers = { "x-oss-hash-crc64ecma" = '15551469492140484855' }
+
+[[http]]
+method = "PUT"
+url = "https://rigs.oss-cn-beijing.aliyuncs.com/session_00001/session.json"
+status = 200
+headers = { "x-oss-hash-crc64ecma" = '2307823715002991039' }
+
+[[http]]
+method = "PUT"
+url = "https://rigs.oss-cn-beijing.aliyuncs.com/session_00002/part_0000.mcap"
+status = 200
+headers = { "x-oss-hash-crc64ecma" = '11806431221804373278' }
+
+# Each file once, every one verified, and no "...checksum differs..." line.
+[expect]
+http = ["PUT https://rigs.oss-cn-beijing.aliyuncs.com/session_00001/part_0000.mcap", "PUT https://rigs.oss-cn-beijing.aliyuncs.com/session_00001/session.json", "PUT https://rigs.oss-cn-beijing.aliyuncs.com/session_00002/part_0000.mcap"]
+logs = ["checksum verified"]
+logs_absent = ["differs"]
