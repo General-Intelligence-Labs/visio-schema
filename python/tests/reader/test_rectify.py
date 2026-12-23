@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import math
 from dataclasses import replace as dc_replace
+from pathlib import Path
 
 import numpy as np
 import pytest
-from _helpers import CAM_H, CAM_W, FISHEYE_D, fisheye_K
+from _helpers import CAM_H, CAM_W, FISHEYE_D, T0, fisheye_K, indexed_frames
 
+from visio_schema import read_mcap
+from visio_schema.foxglove.CameraCalibration_pb2 import CameraCalibration
 from visio_schema.reader import Calibration, CameraCalib, Frame, Session
 
 cv2 = pytest.importorskip("cv2")
@@ -359,3 +362,96 @@ def test_undistorter_maps_reproduce_its_own_cpu_remap():
     img = rng.integers(0, 255, (cam.height, cam.width, 3), dtype=np.uint8)
     mine = cv2.remap(img, *u.maps, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
     assert np.array_equal(mine, u(Frame("/ego/camera/1", 0, img)).image)
+
+
+@pytest.fixture
+def undistort_mcap(monkeypatch):
+    pytest.importorskip("av")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "examples/python"))
+    import undistort_mcap
+
+    return undistort_mcap.main
+
+
+def test_undistort_mcap(rec, tmp_path, undistort_mcap):
+    topic = "/ego/camera/0"
+    capture = {"task": "undistort"}
+    b = rec(device="GILABS-12345678", capture=capture)
+    b.add_camera_calib(topic + "/intrinsics", K=fisheye_K(), D=FISHEYE_D)
+    # Calibration stamps can precede the MCAP log time or be absent.
+    name, schema_name, _, data = b._rows[-1]
+    b._rows[-1] = (name, schema_name, T0 + 94_208, data)
+    unstamped = CameraCalibration.FromString(data)
+    unstamped.ClearField("timestamp")
+    b._rows.append((name, schema_name, T0 + 1_000_000, unstamped.SerializeToString()))
+    frames = indexed_frames(4, h=CAM_H, w=CAM_W)
+    frames[0][:, CAM_W // 4:CAM_W // 2] = 255  # A stripe that moves under the remap.
+    b.add_camera(topic, frames)
+    b.add_imu_bundle("/ego/imu/0/raw", T0, [0, 1_000_000])
+    src, dst = b.write(), tmp_path / "out.mcap"
+    args = [str(src), str(dst)]
+    assert undistort_mcap(args) == 0
+    assert undistort_mcap(args) == 2
+
+    stamps = []
+    for msg, ch in read_mcap(dst):
+        if ch.topic == name:
+            info = CameraCalibration.FromString(msg.payload)
+            stamp = info.timestamp.ToNanoseconds() if info.HasField("timestamp") else None
+            stamps.append((msg.timestamp.ToNanoseconds(), stamp))
+    assert stamps == [(T0 + 94_208, T0), (T0 + 1_000_000, None)]
+
+    result = Session(dst)
+    cam = result.calibration.cams[topic]
+    assert cam.model == "plumb_bob" and np.allclose(cam.D, 0)
+    assert result.metadata.capture == capture
+    assert result.metadata.device == b.device
+    source = Session(src)
+    und = Undistorter.from_calibration(source.calibration, topic)
+    np.testing.assert_allclose(cam.K, und.K)
+    before = list(source.stream(topics=[topic]))
+    after = list(result.stream(topics=[topic]))
+    assert len(after) == len(frames)
+    assert [f.t_ns for f in after] == [f.t_ns for f in before]
+    # Allow lossy HEVC rounding but not a relabelled, unwarped source image.
+    assert cv2.absdiff(after[0].image, und(before[0]).image).mean() < 5
+
+    def imu(path):
+        return [(ch.topic, m.timestamp, m.seq, m.payload) for m, ch in read_mcap(path)
+                if ch.topic.endswith("/imu/0/raw")]
+
+    original = imu(src)
+    assert len(original) == 1 and imu(dst) == original
+
+    retry = tmp_path / "already-undistorted.mcap"
+    with pytest.raises(ValueError, match="no calibrated fisheye"):
+        undistort_mcap([str(dst), str(retry)])
+    assert not retry.exists()
+
+
+@pytest.mark.parametrize("marked", [False, True])
+def test_undistort_mcap_parts(rec, tmp_path, undistort_mcap, marked):
+    from test_rotation_continuation import write_rows
+
+    topic = "/ego/camera/1"
+    b = rec()
+    b.add_camera_calib(topic + "/intrinsics")
+    calib = (*b._rows[0], 0)
+    # Only marked parts may split a GOP. The second part then has no IDR of its own.
+    b.add_camera(topic, indexed_frames(6, h=CAM_H, w=CAM_W), keyint=12 if marked else 1)
+    video = [(*row, i + 17) for i, row in enumerate(b._rows[1:])]
+    first = write_rows(tmp_path / "first.mcap", [calib, *video[:3]], 0,
+                       metadata=marked, continuation="false")
+    second_calib = (*calib[:2], video[3][2], calib[3], 1)
+    second = write_rows(tmp_path / "second.mcap", [second_calib, *video[3:]], 1, metadata=marked)
+    dst = tmp_path / "out.mcap"
+    if marked:
+        with pytest.raises(ValueError, match="cannot decode video"):
+            undistort_mcap([str(second), str(dst)])
+        assert not dst.exists()
+
+    assert undistort_mcap([str(second), str(first), str(dst)]) == 0
+    result = Session(dst)
+    assert result.metadata_record("visio.rotation") is None
+    assert [f.t_ns for f in result.stream([topic])] == [row[2] for row in video]
+    assert [msg.seq for msg, ch in read_mcap(dst) if ch.topic == topic] == [r[4] for r in video]
