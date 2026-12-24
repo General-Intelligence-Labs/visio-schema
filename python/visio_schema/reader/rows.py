@@ -220,6 +220,8 @@ class DecodePool:
                     break
                 buf.append(el)
                 pending += isinstance(el, PendingFrame)
+                if not pending:
+                    break  # No decode to overlap; don't read ahead through a sparse topic.
             if not buf:
                 return
             el = buf.popleft()
@@ -298,7 +300,7 @@ def cpu_video_decoders(
 
 
 def _reorder(
-    items: Iterable[tuple[Ns, Ns, Element]], reorder_ns: Ns
+    items: Iterable[tuple[Ns, Ns, Element | None]], reorder_ns: Ns
 ) -> Iterator[Element]:
     """Release elements in ``t_ns`` order once safe (bounded watermark heap).
 
@@ -320,8 +322,10 @@ def _reorder(
     watermark: Ns = 0
     for t_ns, arrival, el in items:
         watermark = max(watermark, arrival)
-        heapq.heappush(heap, (t_ns, seq, el))
-        seq += 1
+        # A file boundary can advance the watermark without adding an element.
+        if el is not None:
+            heapq.heappush(heap, (t_ns, seq, el))
+            seq += 1
         cutoff = watermark - reorder_ns
         while heap and heap[0][0] <= cutoff:
             yield heapq.heappop(heap)[2]

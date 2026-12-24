@@ -32,11 +32,13 @@ from .session import (
     SummaryUnavailableError,
     _detect_device,
     _FileIndex,
+    _frame_info_topics,
     _KeyframeProgress,
     _linear_metadata,
     _rotation_from_metadata,
     _rotation_order,
     _RotationIdentity,
+    _StreamReader,
     strip_device_topic_prefix,
 )
 
@@ -150,6 +152,19 @@ class ShardEntry:
     index_source: IndexSource
     messages: int
     rotation: ShardRotation | None = None
+    # Retired CameraFrameInfo uses the same schema name, but has no exposure_us.
+    retired_frame_info: bool = False
+
+    @property
+    def current_frame_info(self) -> bool:
+        return not self.retired_frame_info
+
+    @property
+    def rotation_id(self) -> _RotationIdentity | None:
+        return self.rotation._identity() if self.rotation else None
+
+    def topics(self) -> list[tuple[str, str, int]]:
+        return [(t.topic, t.schema_name, t.message_count) for t in self.topic_info]
 
     @property
     def ref(self) -> ShardRef:
@@ -161,7 +176,7 @@ def _ordered(entries: Sequence[ShardEntry]) -> tuple[ShardEntry, ...]:
         entries[i]
         for i in _rotation_order(
             [e.start_ns for e in entries],
-            [e.rotation._identity() if e.rotation else None for e in entries],
+            [e.rotation_id for e in entries],
             [0] * len(entries),
         )
     )
@@ -210,6 +225,8 @@ class ShardCatalog:
         shards = []
         for entry in self.shards:
             row = asdict(entry)
+            if not entry.retired_frame_info:
+                del row['retired_frame_info']
             row['index_source'] = entry.index_source.value
             row['topic_info'] = [
                 dict(topic=t.topic, schema_name=t.schema_name, messages=t.message_count)
@@ -241,8 +258,10 @@ class ShardCatalog:
                     'index_source',
                     'messages',
                 ),
-                ('rotation',),
+                ('rotation', 'retired_frame_info'),
             )
+            if 'retired_frame_info' in row:
+                _typed(row['retired_frame_info'], bool, 'retired_frame_info')
             _typed(row['key'], str, 'key')
             if not row['key']:
                 raise ValueError('shard key cannot be empty')
@@ -380,7 +399,8 @@ class ShardCatalogBuilder:
 
     @staticmethod
     def _entry_from_provider(shard: ShardRef, provider: ShardProvider) -> ShardEntry:
-        with io.BufferedReader(_ShardReaderIO(provider, shard)) as file:
+        # Keep range reads bounded even where Python defaults to a 128 KiB buffer.
+        with io.BufferedReader(_ShardReaderIO(provider, shard), buffer_size=8192) as file:
             idx = _FileIndex(file, label=shard.key, require_index=True)
             rows = []
             if ROTATION_METADATA in (idx.metadata_names or ()):
@@ -443,6 +463,7 @@ class ShardCatalogBuilder:
             source,
             sum(idx.counts.values()),
             ShardRotation(*rotation) if rotation else None,
+            retired_frame_info=bool(_frame_info_topics(idx)) and not idx.current_frame_info,
         )
 
     def build(self) -> ShardCatalog:
@@ -451,11 +472,11 @@ class ShardCatalogBuilder:
         return catalog
 
 
-class OnDemandSession:
-    """Sequential decoded sampling and indexed windows over provider-pinned shards.
+class OnDemandSession(_StreamReader):
+    """Sequential streaming, decoded sampling and indexed windows over provider-pinned shards.
 
     Catalog inventory never pins local paths. Metadata/calibration load one healthy
-    part lazily; pixel sampling pins one part at a time; sparse queries pin only
+    part lazily; stream() and pixel sampling pin one part at a time; sparse queries pin only
     the parts intersecting their half-open window. Closing generators releases pins.
     """
 
@@ -497,7 +518,11 @@ class OnDemandSession:
             self._device = device
         else:
             self._device = next(iter(devices)) if len(devices) == 1 else None
-        self._reorder_ns = reorder_ns
+        self._index = catalog.shards
+        self._streams = [range(len(self._index))]
+        self._adapters = {}
+        self._exposure_cams_set = None
+        self._reorder_ns = reorder_ns + self._seam_slack()
         self._require_index = require_index
         self._initial_metadata: SessionMeta | None = None
         self._calibration: Calibration | None = None
@@ -694,5 +719,8 @@ class OnDemandSession:
         with self._provider.acquire(entry.ref) as path:
             yield self._local([path], require_index=require_index)
 
-    def stream(self, *args, **kwargs):
-        raise UnsupportedOperationError('OnDemandSession does not support full stream() reads')
+    @contextmanager
+    def _stream_file(self, i):
+        with self._provider.acquire(self._index[i].ref) as path:
+            session = self._local([path])
+            yield session, session._index[0]

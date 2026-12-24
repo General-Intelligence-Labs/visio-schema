@@ -49,6 +49,16 @@ of that one shard. Network/permission/short-read errors and invalid head magic
 remain fatal. A scan does not manufacture chunk indexes or repair the source.
 After `build()`, further indexing is refused; repeated `build()` is allowed.
 
+## Streaming
+
+`OnDemandSession.stream()` accepts the same arguments as `Session.stream()`. For
+example, `session.stream([camera, imu], raw={camera}, start_ns=start, end_ns=end)`
+passes through compressed video and decodes IMU bundles in capture-time order.
+The reader pins one file at a time. Close a partially consumed generator to
+release its pin. Decoding a continuing GOP may first probe earlier parts for
+keyframes. Decoded IMU bundles get five seconds of lookback or the reorder
+window, whichever is longer; increase `reorder_ns` for longer bundles.
+
 ## Sampling
 
 ```python
@@ -79,5 +89,5 @@ persistence, use `catalog.to_json()` / `ShardCatalog.from_json()`;
 
 Metadata/calibration load from the first healthy part; global time bounds come
 from the catalog. `require_index=True` refuses missing summaries;
-`require_chunk_indexes()` refuses scan-only parts. Sidecars and full `stream()`
-reads are unsupported and raise `UnsupportedOperationError`.
+`require_chunk_indexes()` refuses scan-only parts. Sidecars remain unsupported
+and raise `UnsupportedOperationError`.

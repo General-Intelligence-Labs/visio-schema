@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import io
 import json
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 
 import numpy as np
@@ -12,11 +12,13 @@ import pytest
 from _helpers import FRAME_DT, T0, indexed_frames, unindexed_mcap
 from mcap.exceptions import InvalidMagic
 from mcap.writer import IndexType, Writer
-from test_rotation_continuation import write_rows
+from test_rotation_continuation import fixture_rows, write_rows
+from test_stream_window_skip import GAP, _spy_opens
 from test_truncated import _chop_tail, _summary_start
 
 from visio_schema import make_channel
 from visio_schema.reader import (
+    ImuSample,
     IndexSource,
     OnDemandSession,
     Session,
@@ -31,6 +33,7 @@ from visio_schema.reader.session import _FileIndex
 from visio_schema.reader.sharding import _ShardReaderIO
 
 CAM = '/ego/camera/0'
+IMU = '/ego/imu/0/raw'
 
 
 class LocalProvider:
@@ -497,6 +500,98 @@ def test_no_chunk_index_is_not_fabricated(builder, rec):
         lazy.keyframe_records([CAM], start_ns=T0, end_ns=T0 + FRAME_DT)
 
 
+def assert_stream_parity(eager, lazy, provider, **kwargs):
+    expected = list(eager.stream(**kwargs))
+    actual = list(lazy.stream(**kwargs))
+    assert actual
+    for a, b in zip(actual, expected, strict=True):
+        assert type(a) is type(b)
+        np.testing.assert_equal(vars(a), vars(b))
+    assert provider.peak == 1 and not provider.pinned
+    return actual
+
+
+def camera_imu_shards(rec, step):
+    paths = []
+    for i in range(3):
+        t0 = T0 + i * step
+        b = rec(f'{i}.mcap').add_camera(CAM, indexed_frames(5), t0=t0, keyint=5)
+        b.add_imu_bundle(IMU, t0 + 5 * FRAME_DT, [0, FRAME_DT // 2], gyro=(i, 0, 0))
+        paths.append(b.write())
+    return paths
+
+
+@pytest.mark.parametrize('raw', [True, {CAM}, False])
+def test_stream_reorders_overlapping_shards(builder, rec, raw):
+    # The next shard's first frame precedes the previous shard's IMU bundle.
+    paths = camera_imu_shards(rec, 3 * FRAME_DT - 1000)
+    actual = assert_stream_parity(*sessions(builder, paths), topics=[CAM, IMU], raw=raw)
+    assert [e.t_ns for e in actual] == sorted(e.t_ns for e in actual)
+    assert sum(isinstance(e, ImuSample) for e in actual) == (0 if raw is True else 6)
+
+
+@pytest.mark.parametrize('window', [False, True])
+def test_stream_continues_gop_across_shards(builder, tmp_path, window):
+    rows = fixture_rows(tmp_path)
+    paths = [
+        write_rows(tmp_path / f'{i}.mcap', [r for r in rows if lo <= r[4] < hi], i)
+        for i, (lo, hi) in enumerate([(0, 5), (5, 9), (9, 16)])
+    ]
+    # Both cameras need the IDR in part zero to decode the start of part two.
+    kwargs = {}
+    if window:
+        kwargs.update(start_ns=T0 + 11 * FRAME_DT, end_ns=T0 + 13 * FRAME_DT)
+    actual = assert_stream_parity(
+        *sessions(builder, paths), gray=window, parallel_decode=window, **kwargs
+    )
+    assert len(actual) == (4 if window else 32)
+    assert all(f.is_gray == window for f in actual)
+
+
+@pytest.mark.parametrize('retired', [False, True])
+def test_stream_joins_only_current_frame_info(builder, rec, retired):
+    b = rec().add_camera(CAM, indexed_frames(4))
+    add_info = b.add_retired_frame_info if retired else b.add_frame_info
+    eager, lazy, provider = sessions(builder, [add_info(CAM, n=4).write()])
+    restored = OnDemandSession(ShardCatalog.from_json(lazy.catalog.to_json()), provider)
+    frames = assert_stream_parity(eager, restored, provider, topics=[CAM])
+    assert all((frame.exposure is None) == retired for frame in frames)
+
+
+def test_stream_close_does_not_acquire_later_shards(builder, shards):
+    _, lazy, provider = sessions(builder, shards)
+    frames = lazy.stream(['/ego/camera/1'])
+    assert next(frames).t_ns == T0 + 1000
+    frames.close()
+    assert not provider.pinned
+    assert [key for op, key in provider.events if op == 'acquire'] == [shards[0].name]
+
+
+@pytest.mark.parametrize('options', [{}, {'raw': True}, {'parallel_decode': True}])
+def test_single_message_per_shard_stops_at_first_shard(builder, rec, options):
+    paths = camera_imu_shards(rec, GAP)
+    _, lazy, provider = sessions(builder, paths)
+    with closing(lazy.stream([IMU], **options)) as stream:
+        assert next(stream).t_ns == T0 + 5 * FRAME_DT
+    assert not provider.pinned
+    assert [key for op, key in provider.events if op == 'acquire'] == [paths[0].name]
+
+
+@pytest.mark.parametrize('raw', [False, {CAM}, True])
+def test_stream_skips_distant_imu_shards(builder, rec, monkeypatch, raw):
+    paths = camera_imu_shards(rec, GAP)
+    eager, lazy, provider = sessions(builder, paths)
+    opened = _spy_opens(monkeypatch)
+    start = T0 + 2 * GAP + FRAME_DT
+    end = start + 5 * FRAME_DT
+    actual = assert_stream_parity(
+        eager, lazy, provider, topics=[CAM, IMU], raw=raw, start_ns=start, end_ns=end
+    )
+    assert sum(isinstance(e, ImuSample) for e in actual) == (0 if raw is True else 2)
+    assert set(opened) == {paths[-1].name}
+    assert [key for op, key in provider.events if op == 'acquire'] == [paths[-1].name]
+
+
 @pytest.mark.parametrize('every_n', [1, 2, 4])
 @pytest.mark.parametrize('window', [False, True])
 def test_three_shard_decoded_parity_and_phase(builder, shards, every_n, window):
@@ -758,9 +853,9 @@ def test_explicit_unsupported_and_invalid_queries(builder, shards):
     eager, lazy, provider = sessions(builder, shards)
     with pytest.raises(UnsupportedOperationError, match='sidecars'):
         OnDemandSession(lazy.catalog, provider, sidecars=['anything'])
-    with pytest.raises(UnsupportedOperationError, match='stream'):
-        lazy.stream()
     for session in (eager, lazy):
+        with pytest.raises(ValueError, match='parallel_decode'):
+            session.stream(raw=True, parallel_decode=True)
         with pytest.raises(ValueError):
             session.keyframe_stream('/missing')
         with pytest.raises(ValueError):
