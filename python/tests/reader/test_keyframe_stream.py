@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 from _helpers import FRAME_DT, T0, indexed_frames
 
-from visio_schema.reader import Frame, HevcDecoder, Session
+from visio_schema.reader import Frame, HevcDecoder, RecordingReadError, Session
 from visio_schema.reader import session as session_mod
 
 CAM = "/ego/camera/0"
@@ -97,9 +97,9 @@ def test_an_unparsable_codec_is_refused_by_both_entry_points(rec):
     b = rec()
     b.add_camera(CAM, indexed_frames(6), fmt="av1")
     path = b.write()
-    with pytest.raises(ValueError, match="cannot locate keyframes in 'av1'"):
+    with pytest.raises(RecordingReadError, match="cannot locate keyframes in 'av1'"):
         Session([path]).keyframe_cadence(CAM)
-    with pytest.raises(ValueError, match="Session.stream"):
+    with pytest.raises(RecordingReadError, match="Session.stream"):
         list(Session([path]).keyframe_stream(CAM))
 
 
@@ -317,7 +317,7 @@ def test_a_stream_with_no_keyframes_fails_rather_than_yielding_nothing(
 ):
     """`is_keyframe`'s quiet `False` is only safe because this backstop is loud."""
     monkeypatch.setattr(session_mod, "is_keyframe", lambda fmt, au: False)
-    with pytest.raises(ValueError, match="no keyframe among them"):
+    with pytest.raises(RecordingReadError, match="no keyframe among them"):
         list(Session([gop_rec]).keyframe_stream(CAM))
 
 
