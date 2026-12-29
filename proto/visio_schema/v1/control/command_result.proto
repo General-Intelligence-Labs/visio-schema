@@ -460,6 +460,18 @@ message DeviceState {
   }
   GpsTagging gps_tagging = 39;
 
+  // ── automatic time ──
+  // Whether the device sets its clock from the internet (SetAutoTime).
+  // UNSUPPORTED covers both "this device has no internet access of its own"
+  // (a rig's limb, a board without Wi-Fi) and "this firmware predates the
+  // switch", and lets the app HIDE the control.
+  enum AutoTime {
+    AUTO_TIME_UNSUPPORTED = 0;
+    AUTO_TIME_ENABLED     = 1;
+    AUTO_TIME_DISABLED    = 2;
+  }
+  AutoTime auto_time = 62;
+
   // ── BLE ──
   // Whether the BLE control transport is on (SetBle). UNSUPPORTED covers both
   // "this board's image carries no Bluetooth" and "this firmware predates the

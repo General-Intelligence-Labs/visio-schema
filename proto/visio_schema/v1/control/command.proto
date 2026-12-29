@@ -85,6 +85,7 @@ message Command {
     NoticePackCommand notice_pack = 57;
     PluginCommand plugin = 58;
     SetMaxExposure set_max_exposure = 59;
+    SetAutoTime set_auto_time = 60;
   }
 }
 
@@ -595,8 +596,8 @@ message SetRecordingMeta {
   optional string environment_id = 10;
 }
 
-// Set the device's wall clock + UTC offset. The boards have no RTC and boot
-// to 1970-01-01, so a host pushes the real time (typically right after it
+// Set the device's wall clock + UTC offset. A board may boot without a
+// clock it can trust, so a host pushes the real time (typically right after it
 // connects, before recording) so session timestamps are correct. Answered by a
 // CommandResult (ok + DeviceState).
 //
@@ -613,6 +614,24 @@ message SetTime {
   // them out, and the stored fix is kept.
   optional double latitude  = 3;  // GPS
   optional double longitude = 4;  // GPS
+}
+
+// Enable/disable setting the clock from the internet on this device.
+//
+// Switched ON, a device that has internet access asks public time servers for
+// UTC once per boot and sets its wall clock from the first that answers.
+// SetTime keeps working either way, and the last one to set the clock wins.
+// Switched OFF the device sends no time request. A recording holds this off
+// until it ends; it does not hold off SetTime.
+//
+// The servers give UTC only: the UTC offset still comes from a host (SetTime).
+//
+// Persisted to a device-side sidecar and applied without a reboot; switching ON
+// fetches the time at once unless this boot already has it or a recording is
+// running. Default is ENABLED.
+// The current value is reported in DeviceState.auto_time.
+message SetAutoTime {
+  bool enabled = 1;
 }
 
 // Provision Wi-Fi STA credentials and (re)associate. Replaces POST /wifi.

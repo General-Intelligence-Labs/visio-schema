@@ -6,6 +6,16 @@ bump the MINOR version.
 
 ## Unreleased
 
+### SetAutoTime — set the clock from the internet
+
+`Command.set_auto_time` (tag 60) switches a device's automatic time on or off:
+with internet access, it asks public time servers for UTC once per boot and sets
+its wall clock, waiting for a running recording to end. Persisted device-side,
+default on. `DeviceState.auto_time`
+(field 62) reports it; `UNSUPPORTED` means the device has no internet access of
+its own or predates the switch. `SetTime` is unchanged, and the last one to set
+the clock wins. Additive.
+
 ### SetMaxExposure — a per-unit cap on exposure time
 
 `Command.set_max_exposure` (tag 59) caps every camera's exposure at

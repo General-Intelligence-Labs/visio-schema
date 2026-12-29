@@ -87,8 +87,8 @@ GCS's HMAC keys are created per service account under *Cloud Storage →
 Settings → Interoperability*; they are what its S3-compatible XML API
 authenticates with. An organization policy that forbids HMAC keys therefore
 forbids this integration — there is no fallback to a service-account JSON key,
-because that would need OAuth2 token refresh and RSA signing on a device with no
-NTP.
+because that would need OAuth2 token refresh and RSA signing on a device whose
+clock may never have been set.
 
 **Where the region is not in the host, the UI must not pretend otherwise.** GCS
 has to ask, because only the operator knows the bucket's location. Azure must
@@ -251,7 +251,7 @@ implementation silently does the wrong thing:
   `<Contents><Key>` finds nothing and reports an empty bucket rather than an
   error, so a wrong dialect reads as "the customer has no recordings".
 - **`x-ms-date` is checked against Azure's clock** with a ~15-minute window.
-  A device with no NTP therefore MUST correct its clock from the response
+  A device whose clock may never have been set therefore MUST correct it from the response
   `Date:` header and re-sign, which on the S3-family rows is merely defensive.
 
 Azure has **no per-operation grant** as fine as the Aliyun RAM / AWS IAM /

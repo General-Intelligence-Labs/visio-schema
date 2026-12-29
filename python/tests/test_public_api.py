@@ -72,6 +72,7 @@ REQUIRED_COMMAND_BODIES = frozenset(
         "ingest_check_receipt",
         "set_max_recording_duration",
         "set_max_exposure",
+        "set_auto_time",
     }
 )
 
@@ -91,7 +92,7 @@ def test_camera_and_ingest_wire_numbers_coexist():
             "ingest_sign": 49, "ingest_open_credentials": 50,
             "ingest_check_receipt": 51,
             "set_max_recording_duration": 52, "set_capture_preset": 55,
-            "set_max_exposure": 59,
+            "set_max_exposure": 59, "set_auto_time": 60,
         },
         command_result_pb2.CommandResult: {
             "snapshot": 14, "ingest_signature": 15, "ingest_credentials": 16,
@@ -104,7 +105,7 @@ def test_camera_and_ingest_wire_numbers_coexist():
             "capture_settings": 50,
             "supported_video_modes": 51, "capture_state": 52,
             "notices": 58, "camera_sensors": 59,
-            "max_exposure_us": 61,
+            "max_exposure_us": 61, "auto_time": 62,
         },
     }
     for message, fields in expected.items():
@@ -338,6 +339,13 @@ def test_proto_command_schema_present():
     assert cap.DESCRIPTOR.fields_by_name["max_exposure_us"].number == 1
     mexp = state.DESCRIPTOR.fields_by_name["max_exposure_us"]
     assert mexp.has_presence and mexp.number == 61
+
+    # ── automatic time ──
+    # Tri-state like gps_tagging: 0 is "cannot, or predates the switch".
+    assert body_to_type["set_auto_time"] == "SetAutoTime"
+    assert state.AUTO_TIME_UNSUPPORTED == 0
+    assert state.AUTO_TIME_ENABLED == 1
+    assert state.AUTO_TIME_DISABLED == 2
 
     # notice_volume carries explicit presence: absence means "no speaker or
     # pre-volume firmware" and hides the app control, which a plain uint32
