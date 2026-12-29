@@ -84,9 +84,17 @@ message Command {
     SetRequiredDevices set_required_devices = 56;
     NoticePackCommand notice_pack = 57;
     PluginCommand plugin = 58;
-    SetMaxExposure set_max_exposure = 59;
+    SetGloveZero set_glove_zero = 59;
     SetAutoTime set_auto_time = 60;
+    SetMaxExposure set_max_exposure = 61;
   }
+}
+
+// Persist the head's USB tactile glove zero policy. The first capture after
+// boot or rebinding always measures a new zero; this command cannot disable
+// that requirement. A change applies to the next capture request.
+message SetGloveZero {
+  bool before_each_capture = 1;
 }
 
 // Persist a board-advertised capture preset. Applied after restart; resolution

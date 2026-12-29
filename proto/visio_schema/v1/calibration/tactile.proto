@@ -30,6 +30,7 @@ syntax = "proto3";
 package visio_schema.v1.calibration;
 
 import "foxglove/PackedElementField.proto";
+import "google/protobuf/timestamp.proto";
 
 message TactileLayout {
   // Provenance of the x/y coordinates. v1 ships LOGICAL only.
@@ -68,4 +69,27 @@ message TactileLayout {
 
   repeated Group groups = 2;  // element-layout table (few entries)
   repeated Point points = 3;  // one entry per taxel; references a group
+
+  // An optional zero measured from the original scalar readings. It changes
+  // neither the geometry nor TactileRaw.data. Absence means no usable zero.
+  // Consumers subtract in raw units before applying display ranges or clamps.
+  message Zero {
+    string unit = 1;  // physical sensor identity, not just its left/right side
+    // Changes whenever the producer binds a connection or changes its layout.
+    uint64 binding_generation = 2;
+    // Unique across producer boots; unchanged when a later take reuses it.
+    string calibration_id = 3;
+    // Half-open sampling window [start_time, end_time), in the same producer
+    // monotonic clock as TactileRaw.timestamp, independent of retransmission.
+    google.protobuf.Timestamp start_time = 4;
+    google.protobuf.Timestamp end_time = 5;
+    uint64 sample_count = 6;  // complete frames contributing to every mean
+    // This zero describes a contiguous, uniform scalar buffer. Entry i is the
+    // mean of the scalar beginning at raw byte i * scalar_stride_bytes, using
+    // the numeric type described by the layout. Include unmapped raw scalars,
+    // not only the subset of readings which have a geometric Point.
+    uint32 scalar_stride_bytes = 7;
+    repeated double means = 8 [packed = true];
+  }
+  Zero zero = 4;
 }

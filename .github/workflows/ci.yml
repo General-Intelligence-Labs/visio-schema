@@ -96,7 +96,7 @@ jobs:
         # "" proves the wire contract installs and passes with no extras at
         # all; the full leg covers every optional surface. [dev] carries
         # import-linter for the layering contract.
-        extra: ["", "[dev,display,reader,dataset]"]
+        extra: ["", "[dev,display,reader,dataset,rectify]"]
     steps:
       - uses: actions/checkout@v4
         with:

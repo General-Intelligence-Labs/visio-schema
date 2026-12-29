@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <future>
 #include <map>
 #include <memory>
@@ -16,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <thread>
 
 #include "mcap_arena_boundary.hpp"
 #include "mcap_writer_test_util.hpp"
@@ -93,7 +95,7 @@ class PreparedWriter : public testing::Test {
     writer_.reset();
     std::remove(path_.c_str());
   }
-  void Open(bool video = true) {
+  void Open(bool video = true, McapWritePacing pacing = {}) {
     writer_.reset();
     McapRotationPolicy rotation;
     rotation.start_wait = 20ms;
@@ -108,8 +110,41 @@ class PreparedWriter : public testing::Test {
     writer_ = std::make_unique<McapWriterEndpoint>(
         path_, resolve_, 0, 0, transport::WritePolicy::lossless(),
         std::map<std::string, std::string>{}, true, 0, 0,
-        std::optional<RecordingKey>{}, McapReadbackOptions{}, storage_, 0ms,
-        rotation);
+        pacing.backlog_bytes ? std::optional{mcap_test::TestKey(7)}
+                             : std::nullopt,
+        McapReadbackOptions{}, storage_, 0ms, rotation, pacing);
+  }
+  void StartBurst() {
+    Open(false, {5s, 1024 * 1024});
+    writer_->PrepareStart();
+    writer_->Send(Data(kFirstDynamic, std::string(800 * 1024, 'x')));
+    writer_->ActivatePrepared();
+    // Observe the first real slice with the remainder still pending.
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (std::filesystem::file_size(path_) < 64 * 1024 &&
+           std::chrono::steady_clock::now() < deadline)
+      std::this_thread::sleep_for(1ms);
+    ASSERT_GE(std::filesystem::file_size(path_), 64u * 1024);
+    writer_->Send(Data(kFirstDynamic, "first-tail"));
+    std::this_thread::sleep_for(100ms);
+    ASSERT_EQ(writer_->stats().writes, 0u);
+  }
+  void ExpectDrained() {
+    // Stop would also wake the writer, so require progress before Stop.
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (writer_->pending_bytes() &&
+           std::chrono::steady_clock::now() < deadline)
+      std::this_thread::sleep_for(1ms);
+    EXPECT_EQ(writer_->pending_bytes(), 0u);
+    ASSERT_TRUE(writer_->StopFor(2s));
+    EXPECT_EQ(writer_->stats().writes, 3u);
+    EXPECT_EQ(writer_->stats().dropped, 0u);
+    const auto bytes =
+        mcap_test::DecryptPart(SlurpFile(path_), mcap_test::TestKey(7));
+    EXPECT_TRUE(mcap_test::EndsWithMcapMagic(bytes));
+    EXPECT_NE(bytes.find(std::string(800 * 1024, 'x')), std::string::npos);
+    EXPECT_NE(bytes.find("first-tail"), std::string::npos);
+    EXPECT_NE(bytes.find("last-tail"), std::string::npos);
   }
   void Pair(Point point, const char* left = "exact-left",
             const char* right = "exact-right") {
@@ -147,6 +182,45 @@ class PreparedWriter : public testing::Test {
   std::shared_ptr<Storage> storage_ = std::make_shared<Storage>();
   std::unique_ptr<McapWriterEndpoint> writer_;
 };
+
+TEST_F(PreparedWriter, DrainWakesAndAcceptsTail) {
+  for (int take = 0; take < 2; ++take) {
+    ASSERT_NO_FATAL_FAILURE(StartBurst());
+    writer_->BeginDrain();
+    writer_->Send(Data(kFirstDynamic, "last-tail"));
+    ASSERT_NO_FATAL_FAILURE(ExpectDrained());
+    const auto stats = writer_->stats();
+    EXPECT_EQ(stats.slow_writes, 0u);
+    EXPECT_LT(stats.max_block_ns, 100'000'000u);
+    EXPECT_LT(stats.blocked_ns, 100'000'000u);
+  }
+}
+
+TEST_F(PreparedWriter, StartPairBypassesPacing) {
+  Open(true, {5s, 4 * 1024 * 1024});
+  writer_->PrepareStart();
+  writer_->ArmStart(target_, 1s);
+  Pair(target_, std::string(800 * 1024, 'x').c_str());
+  writer_->ActivatePrepared();
+  ASSERT_TRUE(writer_->WaitForStart(2s));
+  EXPECT_TRUE(writer_->StopFor(2s));
+  EXPECT_EQ(writer_->stats().video_frames, 2u);
+}
+
+TEST_F(PreparedWriter, BacklogWakesNonemptyQueue) {
+  ASSERT_NO_FATAL_FAILURE(StartBurst());
+  // Only the sum of the in-flight and queued payload crosses 1 MiB.
+  writer_->Send(Data(kFirstDynamic, std::string(256 * 1024, 'y') +
+                                       "last-tail"));
+  ExpectDrained();
+}
+
+TEST_F(PreparedWriter, StopInterruptsPacing) {
+  ASSERT_NO_FATAL_FAILURE(StartBurst());
+  ASSERT_TRUE(writer_->StopFor(2s));
+  EXPECT_EQ(writer_->stats().writes, 2u);
+  EXPECT_TRUE(mcap_test::PartIsWhole(path_, mcap_test::TestKey(7)));
+}
 
 TEST_F(PreparedWriter, QueuesUntilActivation) {
   Open();

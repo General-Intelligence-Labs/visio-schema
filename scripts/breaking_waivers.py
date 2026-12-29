@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Field-scoped waiver filter for `make breaking`.
+"""Change-scoped waiver filter for `make breaking`.
 
 `buf breaking` (FILE category) is the wire-compat gate. Some of its rules fire
 on safe, deliberate schema evolution: FIELD_NO_DELETE on a field whose number and
@@ -8,8 +8,9 @@ name are `reserved`, FIELD_SAME_CARDINALITY on a field gaining explicit presence
 `WIRE_JSON`, or a path-level `ignore`, would let *future* changes pass silently
 too). Instead we waive ONLY the exact, reviewed changes below, keyed by rule +
 file + message + field number (+ the transition, where a rule covers both
-directions). Everything else — a change to any other field (including a new one
-in the same file), a renumber, a type change — still fails the gate.
+directions), or an exact diagnostic for a retired file. Everything else —
+a change to any other field (including a new one in the same file), a renumber,
+a type change — still fails the gate.
 
 Usage (wired into the Makefile `breaking` target):
     buf breaking proto --against <baseline> --error-format json | breaking_waivers.py
@@ -30,13 +31,28 @@ import json
 import re
 import sys
 
-# Each waiver authorizes one buf rule for a specific, enumerated set of field
-# NUMBERS in ONE named message. Add an entry only for a reviewed change: a
-# reserved deletion, or a presence change the CHANGELOG proves wire-compatible.
+# Each waiver authorizes one buf rule for a reviewed file or a specific,
+# enumerated set of field NUMBERS in ONE named message. File removals match
+# the full diagnostic. Field removals and presence changes match the tags.
 # Matching on the message name (not just the file) matters: a file can
 # grow a second message, and a waived number could recur there — the message name
 # keeps the waiver pinned to the message it was reviewed against.
 WAIVERS: list[dict] = [
+    {
+        "rule": "FILE_NO_DELETE",
+        "path": "proto/visio_schema/v1/control/camera_sensor.proto",
+        "diagnostic": 'Previously present file '
+                      '"visio_schema/v1/control/camera_sensor.proto" '
+                      'was deleted.',
+        "reason": "Owner-approved camera model API removal (c74f5d9).",
+    },
+    {
+        "rule": "FIELD_NO_DELETE",
+        "path": "proto/visio_schema/v1/control/command_result.proto",
+        "diagnostic": 'Previously present field "59" with name '
+                      '"camera_sensors" on message "DeviceState" was deleted.',
+        "reason": "Owner-approved camera model API removal (c74f5d9).",
+    },
     {
         "rule": "FIELD_NO_DELETE",
         "path": "proto/visio_schema/v1/calibration/imu.proto",
@@ -118,12 +134,22 @@ def _waiver_for(err: dict) -> dict | None:
     text = err.get("message", "")
     num_match = _FIELD_NUM.search(text)
     msg_match = _MESSAGE.search(text)
-    if not num_match or not msg_match:
-        return None
-    num, message = int(num_match.group(1)), msg_match.group(1)
     for w in WAIVERS:
-        if (err.get("type") == w["rule"]
-                and err.get("path") == w["path"]
+        if err.get("type") != w["rule"]:
+            continue
+        if "diagnostic" in w:
+            # buf omits path for deleted files; the full diagnostic names
+            # the exact file. A field diagnostic still requires its path.
+            if (text == w["diagnostic"]
+                    and err.get("path", w["path"]
+                                if w["rule"] == "FILE_NO_DELETE" else None)
+                    == w["path"]):
+                return w
+            continue
+        if not num_match or not msg_match:
+            continue
+        num, message = int(num_match.group(1)), msg_match.group(1)
+        if (err.get("path") == w["path"]
                 and message == w["message"]
                 and num in w["fields"]
                 and w.get("transition", "") in text):
@@ -143,13 +169,15 @@ def main() -> int:
     if waived:
         print(f"make breaking: {len(waived)} error(s) waived by scripts/breaking_waivers.py:")
         for err in waived:
-            print(f"  [waived] {err['path']}: {err['message']}")
+            print(f"  [waived] {err.get('path', '<unknown>')}: "
+                  f"{err['message']}")
 
     if survivors:
         print(f"make breaking: {len(survivors)} un-waived wire-breaking "
               "change(s):", file=sys.stderr)
         for err in survivors:
-            loc = f"{err['path']}:{err.get('start_line', '?')}"
+            loc = (f"{err.get('path', '<unknown>')}:"
+                   f"{err.get('start_line', '?')}")
             print(f"  {loc}: {err['type']}: {err['message']}", file=sys.stderr)
         return 1
 

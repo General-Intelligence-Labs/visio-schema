@@ -67,6 +67,7 @@ struct McapWriterStats {
   // Accepted CompressedVideo messages; see McapWriter::video_frames_written.
   // Final only after StopFor succeeds, including queue and staging drain.
   std::uint64_t video_frames = 0;
+  // Storage timing excludes intentional pacing waits.
   std::uint64_t blocked_ns = 0;
   std::uint64_t max_block_ns = 0;
   std::uint64_t slow_writes = 0;
@@ -105,6 +106,13 @@ struct McapWriterStats {
   std::uint64_t part_open_retries = 0;
 };
 
+struct McapWritePacing {
+  // Minimum time between encrypted slice starts while below the backlog
+  // threshold. Zero in either field leaves the writer unpaced.
+  std::chrono::microseconds slice_interval{};
+  std::size_t backlog_bytes = 0;
+};
+
 class McapWriterEndpoint : public transport::Endpoint {
  public:
   // rotate_on_keyframe + pair_guard_ns are forwarded to the inner McapWriter;
@@ -124,7 +132,8 @@ class McapWriterEndpoint : public transport::Endpoint {
       McapReadbackOptions readback = {},
       std::shared_ptr<WriterStorage> storage = {},
       std::chrono::milliseconds checkpoint_interval = {},
-      std::optional<McapRotationPolicy> rotation_policy = std::nullopt);
+      std::optional<McapRotationPolicy> rotation_policy = std::nullopt,
+      McapWritePacing pacing = {});
   ~McapWriterEndpoint() override;
 
   McapWriterEndpoint(const McapWriterEndpoint&) = delete;
@@ -137,6 +146,9 @@ class McapWriterEndpoint : public transport::Endpoint {
   // video or traffic. Start alone does not release a prepared worker.
   // Preparing an already running worker is a programming error.
   void PrepareStart();
+  // Cancel pacing for the rest of this take. Still accept all tail data
+  // until the normal Stop/StopFor boundary.
+  void BeginDrain();
   void ActivatePrepared();  // release the prepared worker; never spawn
   void Send(const Message& msg) override;  // resolve + enqueue
   // Same caller serialization and reclaim wait as Send. Accepted means this
@@ -230,6 +242,8 @@ class McapWriterEndpoint : public transport::Endpoint {
   void WriterLoop();
   void Finalize() noexcept;
   void SpawnWorker(bool deferred);            // stop_mu_ and mu_ held
+  void PaceSlice(std::chrono::steady_clock::time_point start);
+  std::size_t PendingBytesLocked() const;
   void DrainBatch(std::deque<Entry> &batch);
   void ReleaseFront(std::deque<Entry>& entries,
                     std::unique_lock<std::mutex>& lock);
@@ -245,6 +259,8 @@ class McapWriterEndpoint : public transport::Endpoint {
   const StreamResolver resolve_;
   std::unique_ptr<visio_schema::mcap::McapWriter> writer_;
   transport::WritePolicy policy_;
+  const McapWritePacing pacing_;
+  std::chrono::nanoseconds paced_{};  // writer thread, current Write only
   // Send()-caller-thread-only (the serialized bus dispatch thread); no lock.
   std::unordered_map<std::uint32_t, std::shared_ptr<const Channel>>
       channel_cache_;
@@ -274,6 +290,8 @@ class McapWriterEndpoint : public transport::Endpoint {
   std::uint64_t peak_held_payload_bytes_ = 0;
   bool stop_ = false, finalized_ = false, finalizing_inline_ = false;
   bool deferred_start_ = false;     // guarded by mu_; startup wait only
+  bool draining_ = false;          // guarded by mu_; irreversible per take
+  std::size_t wake_queue_bytes_ = 0;  // nonzero only during a paced wait
   bool reclaim_in_flight_ = false;  // writer claim only; guarded by mu_
   std::thread thread_;
 

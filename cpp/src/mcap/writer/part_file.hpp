@@ -55,8 +55,10 @@ class McapWriter::CloexecFileWriter final : public ::mcap::IWritable {
                              const RecordingKey* key, SpanReadback* readback,
                              PartOutcome* outcome,
                              std::shared_ptr<WriterStorage> storage,
-                             std::chrono::milliseconds checkpoint_interval)
+                             std::chrono::milliseconds checkpoint_interval,
+                             const PaceSlice& pace_slice)
       : outcome_(outcome), storage_(std::move(storage)),
+        pace_slice_(pace_slice),
         checkpoint_interval_(checkpoint_interval), encrypting_(key != nullptr),
         readback_(readback), sync_span_bytes_(sync_span_bytes ?
           std::max<std::uint64_t>(sync_span_bytes, file_sync::kPageBytes) : 0) {
@@ -100,6 +102,11 @@ class McapWriter::CloexecFileWriter final : public ::mcap::IWritable {
     for (uint64_t done = 0; done < size;) {
       const size_t n = static_cast<size_t>(
           std::min<uint64_t>(size - done, kCipherScratchBytes));
+      // Charge encryption and storage time to this slice. Never delay the
+      // last slice, a small record or the start of the next block.
+      using Clock = std::chrono::steady_clock;
+      const bool pace = size - done > n && pace_slice_;
+      const auto start = pace ? Clock::now() : Clock::time_point{};
       // Keystream position is the PLAINTEXT offset, which is size_ — so a
       // short write leaves the next call correctly positioned.
       if (!cipher_->XorAt(size_, src + done, n, scratch_.get())) {
@@ -113,6 +120,7 @@ class McapWriter::CloexecFileWriter final : public ::mcap::IWritable {
           WriteBytes(reinterpret_cast<const std::byte*>(scratch_.get()), n);
       done += landed;
       if (landed != n) return;  // short write already reported
+      if (pace && !outcome_->refused()) pace_slice_(start);
     }
   }
 
@@ -189,6 +197,7 @@ class McapWriter::CloexecFileWriter final : public ::mcap::IWritable {
   }
   PartOutcome* const outcome_;
   const std::shared_ptr<WriterStorage> storage_;
+  const PaceSlice& pace_slice_;
   const std::chrono::milliseconds checkpoint_interval_;
   std::chrono::steady_clock::time_point checkpoint_at_;
 

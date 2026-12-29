@@ -122,6 +122,47 @@ addressable label. A bus **may** additionally prefix a relayed leaf's topics wit
 a root — two ego heads on one bring-up host, say. That prefix goes **in front of**
 the root, and readers strip it before matching.
 
+`TactileLayout.zero` optionally describes a firmware-measured zero in raw
+scalar order. It leaves `TactileRaw.data` and the geometry unchanged. Match
+the physical `unit` and `binding_generation`; `calibration_id` identifies one
+measurement across producer boots. An absent zero has no usable baseline.
+Unplug, replacement or layout changes invalidate the old zero. A producer
+must withdraw it before publishing replacement data; consumers must not carry
+it across a withdrawn stream or a layout without zero.
+
+The sampling window is half-open, five seconds on the producer's monotonic
+clock, shared with `TactileRaw.timestamp`. Each mean includes every accepted
+complete frame in that window, with `sample_count` counting those frames.
+Entry `i` corresponds to raw byte `i * scalar_stride_bytes`: Moxian uses
+460 UINT8 scalars (stride 1), Tachin 1024 little-endian signed INT16 scalars
+(stride 2), including scalars with no geometric point. Decode the layout's
+numeric type before subtracting its double mean. Preserve fractional and
+negative results; only display colouring may clamp negatives to zero. This
+does not convert readings to force units. The device capacity is 1024 means;
+host decoders do not automatically enforce nanopb's bounds. Older consumers
+can ignore the optional zero and continue reading the original layout.
+
+`DeviceState.glove_zero_before_each_capture` advertises support by presence;
+an explicit false is supported and switched off. `Command.set_glove_zero`
+changes the per-capture preference. The first take for the current physical
+binding still requires a zero. Hosts discover this capability through the
+protocol, without a hardware-model field.
+
+During preparation, `CaptureState.preparation_phase` describes posture,
+sampling and the result. Its window and `formal_start_ns` use the head's
+monotonic clock directly, independently of wire-header clock remapping.
+Countdown expiry does not declare success. A nonzero `formal_start_ns`,
+associated with that capture's ID, marks the selected, produced reference
+camera IDR after successful preparation and formal admission. PHONE files
+may include earlier data. The full baseline layout precedes this marker;
+raw frames always keep their original values.
+
+SD parts also carry `tactile_layout:<absolute-layout-topic>` in their capture
+metadata. Its value is lowercase hexadecimal protobuf bytes for the complete
+`TactileLayout`, including zero. The existing part writer repeats this map
+for every part, so decoding a later part does not require an earlier file.
+The ordinary live layout channel remains the source for connected readers.
+
 ## Adding a stream
 
 A device declares it at runtime — no schema edit:

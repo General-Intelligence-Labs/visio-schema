@@ -19,11 +19,8 @@ inline std::uint32_t Le32(const std::uint8_t* p) {
     return p[0] | (std::uint32_t(p[1]) << 8) | (std::uint32_t(p[2]) << 16) | (std::uint32_t(p[3]) << 24);
 }
 
-// Feeds 64-byte blocks to Derived::Block, straight from the caller's buffer
-// where whole blocks are available; only a partial block is copied. These
-// digests run over every byte a plugin uploads, natively, so their speed is
-// the upload's CPU cost (an MD5 that copied each block ran 3.6x slower on an
-// RV1126B than the unrolled one below).
+// Feed whole 64-byte blocks directly to Derived::Block. Only a partial
+// block needs to be buffered across calls.
 template <typename Derived>
 class BlockHash : public Digester {
  public:
@@ -277,8 +274,7 @@ class Crc : public Digester {
     T crc_ = static_cast<T>(~T(0));
 };
 
-// CRC-64/XZ is the firmware's upload checksum too; both run the one
-// implementation, so a digest a plugin asks for is the sum the device checks.
+// The plugin ABI calls the CRC-64/XZ variant kDigestCrc64Ecma.
 class Crc64Ecma : public Digester {
  public:
     void Update(const void* data, std::size_t len) override {

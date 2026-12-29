@@ -18,11 +18,11 @@ the clock wins. Additive.
 
 ### SetMaxExposure — a per-unit cap on exposure time
 
-`Command.set_max_exposure` (tag 59) caps every camera's exposure at
+`Command.set_max_exposure` (tag 61) caps every camera's exposure at
 `max_exposure_us` microseconds (0 = no cap, else 100–1 000 000), so fast motion
 stays sharp; past the cap the AE raises gain instead, so a dim scene gets
 noisier and then darker. Persisted device-side and applied live.
-`DeviceState.max_exposure_us` (field 61, explicit presence) reports the cap in
+`DeviceState.max_exposure_us` (field 63, explicit presence) reports the cap in
 force; its absence means the device cannot run the setting or predates it.
 
 The cap and `SetAntiFlicker` are mutually exclusive, enforced by the device:
@@ -36,24 +36,19 @@ existing field changes meaning.
 Add optional `SystemHealth.fan_rpm` telemetry. A present zero is a valid
 tachometer reading.
 
-### Ingest API: R2 multipart uploads with CRC-64/NVME
+### Ingest API: CRC-64/NVME for Cloudflare R2
 
-On Cloudflare R2, the rig now uploads an Ingest API file larger than 16 MiB in
-parts, with a full-object CRC-64/NVME checksum, and resumes an interrupted file
-from its last complete part
-([`docs/protocol/ingest-api.md`](docs/protocol/ingest-api.md) §4.4–§4.5).
+[R2 file declarations](docs/protocol/ingest-api-r2.md) now support
+`crc64nvme` without `md5` for recordings and `session.json`, including
+single PUTs. Services must support this format before clients use it.
 
-- The stored `ETag` of such a file is not an MD5, so its commit entry adds
-  `crc64nvme`: the canonical Base64 of the checksum's 8 bytes. The service
-  checks it against the value R2 returns on a `HEAD` with
-  `x-amz-checksum-mode: ENABLED`.
-- A part that declares `crc64nvme` appends `:CRC64NVME:<crc64nvme>` to its
-  `content_digest` line. A service that ignores the field signs a different
-  digest, and the rig never accepts its receipt, so a service used with R2
-  must implement it. Sessions on every other store digest as before.
-- R2 credentials need object read as well as write on the folder: the rig
-  lists a file's uploaded parts to resume it, and reads the file's checksum
-  back.
+- Verify size and full-object CRC-64/NVME for files that declare it.
+  A multipart `ETag` is not a file checksum.
+- A recording file with `crc64nvme` appends `:CRC64NVME:<crc64nvme>` to
+  its `content_digest` line. Keep the MD5 field empty when omitted.
+  Existing receipts and the rules for other stores remain valid.
+- R2 credentials require object read and write access within the assigned
+  folder ([Ingest API](docs/protocol/ingest-api.md) §4.4).
 - `visio_schema.ingest.ManifestEntry` gains `crc64nvme`. The C++ codec's
   `wire/codec/crc64.hpp` gains `Crc64NvmeUpdate` beside `Crc64EcmaUpdate`.
 
