@@ -7,12 +7,15 @@ pin the committed file to the generator so neither can drift alone.
 """
 
 import base64
+import dataclasses
 import hashlib
 import hmac
+import json
 
 import _golden
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+
 from visio_schema.ingest import (
     CredentialsTampered,
     ManifestEntry,
@@ -173,6 +176,71 @@ def test_manifest_binds_nvme() -> None:
     gen = _golden.load_generator("gen_ingest_vectors")
     assert manifest_lines(gen.NVME_MANIFEST) == text("nvme_digest.parts")
     assert content_digest(gen.NVME_MANIFEST) == text("nvme_digest.value")
+
+
+def test_crc_only_receipt_omits_md5() -> None:
+    # The same bytes yield a different digest when the MD5 field is empty.
+    spec = (_golden.REPO / "docs/protocol/ingest-api-r2.md").read_text()
+    example = json.loads(spec.split("```json\n", 1)[1].split("```", 1)[0])
+    (part,) = example["parts"]
+    assert "md5" not in part
+    assert example["metadata_file"] == {
+        "name": "session.json",
+        "bytes": 2,
+        "crc64nvme": "Sv1wpwepjTw=",
+    }
+    entry = ManifestEntry(part["name"], part["bytes"], crc64nvme=part["crc64nvme"])
+    assert manifest_lines([entry]) == text("crc_only_digest.parts")
+    assert f"\n{manifest_lines([entry])}```" in spec
+    assert f"`{content_digest([entry])}`" in spec
+    assert content_digest([entry]) != text("nvme_digest.value")
+    assert text("crc_only_receipt.value") != text("nvme_receipt.value")
+
+
+@pytest.mark.parametrize(
+    ("prefix", "lines"),
+    [
+        ("crc_only", "ego_0000.mcap:9::CRC64NVME:rosUhgp5mIg=\n"),
+        (
+            "upgrade",
+            "ego_0000.mcap:9:25f9e794323b453885f5181f1b624d0b:CRC64NVME:rosUhgp5mIg=\n"
+            "ego_0001.mcap:9:25f9e794323b453885f5181f1b624d0b\n"
+            "ego_0002.mcap:9::CRC64NVME:rosUhgp5mIg=\n",
+        ),
+    ],
+)
+def test_r2_receipt_vectors(prefix: str, lines: str) -> None:
+    # A single receipt can bind all three checksum formats.
+    digest = hashlib.sha256(lines.encode()).hexdigest()
+    session_key = text("receipt.session_key")
+    payload = "\n".join(["VISIO-COMMIT", DEVICE_ID, text("receipt.upload_id"), session_key, digest])
+    assert text(f"{prefix}_digest.parts") == lines
+    assert text(f"{prefix}_digest.value") == digest
+    assert text(f"{prefix}_receipt.value") == _hmac(payload)
+
+
+# The manifest as the published spec states it. A service implements
+# docs/protocol/ingest-api.md, not this package, so every field the reference
+# digests must be named there and its worked example must be this exact line.
+SPEC = (_golden.REPO / "docs/protocol/ingest-api.md").read_text()
+# ManifestEntry field -> its key in the commit request.
+_COMMIT_KEYS = {"name": "name", "size": "bytes", "md5": "md5", "crc64nvme": "crc64nvme"}
+
+
+def test_spec_names_every_manifest_field() -> None:
+    assert set(_COMMIT_KEYS) == {f.name for f in dataclasses.fields(ManifestEntry)}
+    for key in _COMMIT_KEYS.values():
+        assert f'"{key}":' in SPEC, key
+
+
+def test_spec_worked_example_is_the_reference_line() -> None:
+    # The spec's example part holds the ASCII text 123456789; its CRC-64/NVME
+    # is the catalogue check value.
+    (entry,) = _golden.load_generator("gen_ingest_vectors").NVME_MANIFEST
+    assert entry.md5 == hashlib.md5(b"123456789").hexdigest()
+    assert base64.b64decode(entry.crc64nvme) == (0xAE8B14860A799888).to_bytes(8, "big")
+    assert f"\n{manifest_lines([entry])}```" in SPEC
+    assert f"`{content_digest([entry])}`" in SPEC
 
 
 @pytest.mark.parametrize(

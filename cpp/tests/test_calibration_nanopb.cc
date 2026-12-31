@@ -7,16 +7,28 @@
 #include <pb_decode.h>
 #include <pb_encode.h>
 
-#include <string>
 #include <cstring>
+#include <memory>
+#include <string>
 #include <vector>
 
 #include "foxglove/CameraCalibration.pb.h"
 #include "foxglove/FrameTransform.pb.h"
+#include "golden_vectors_test_util.hpp"
 #include "visio_schema/v1/calibration/imu.pb.h"
+#include "visio_schema/v1/calibration/tactile.pb.h"
 #include "visio_schema/v1/control/command.pb.h"
 
 namespace {
+
+auto NewLayout() {
+  using Layout = visio_schema_v1_calibration_TactileLayout;
+  const auto release = [](Layout *layout) {
+    pb_release(visio_schema_v1_calibration_TactileLayout_fields, layout);
+    delete layout;
+  };
+  return std::unique_ptr<Layout, decltype(release)>(new Layout{}, release);
+}
 
 template <typename T>
 std::string Encode(const pb_msgdesc_t* fields, const T& msg) {
@@ -37,6 +49,64 @@ bool Decode(const pb_msgdesc_t* fields, const std::string& buf, T* out) {
 }
 
 }  // namespace
+
+TEST(TactileZeroWire, OldLayout) {
+  const auto vectors = visio_golden::Load("tactile_vectors.txt");
+  const auto &raw = vectors.at("legacy.layout");
+  auto layout = NewLayout();
+  ASSERT_TRUE(Decode(visio_schema_v1_calibration_TactileLayout_fields, raw,
+                     layout.get()));
+  EXPECT_EQ(layout->zero, nullptr);
+  ASSERT_EQ(layout->points_count, 1u);
+  EXPECT_STREQ(layout->points[0].part, "thumb");
+  EXPECT_EQ(Encode(visio_schema_v1_calibration_TactileLayout_fields, *layout),
+            raw);
+}
+
+TEST(TactileZeroWire, CompleteMatrices) {
+  const auto vectors = visio_golden::Load("tactile_vectors.txt");
+  for (const char *name : {"moxian.layout", "tachin.layout"}) {
+    const bool bytes = std::string(name) == "moxian.layout";
+    const auto &raw = vectors.at(name);
+    auto layout = NewLayout();
+    ASSERT_TRUE(Decode(visio_schema_v1_calibration_TactileLayout_fields, raw,
+                       layout.get()))
+        << name;
+    ASSERT_NE(layout->zero, nullptr);
+    const auto &zero = *layout->zero;
+    EXPECT_STREQ(zero.unit, "glove-1");
+    EXPECT_EQ(zero.binding_generation, 9007199254740993ULL);
+    EXPECT_STREQ(zero.calibration_id, "boot-a/zero-1");
+    ASSERT_TRUE(zero.has_start_time);
+    ASSERT_TRUE(zero.has_end_time);
+    EXPECT_EQ(zero.start_time.seconds, 9007199254LL);
+    EXPECT_EQ(zero.end_time.seconds, 9007199259LL);
+    EXPECT_EQ(zero.start_time.nanos, 123);
+    EXPECT_EQ(zero.end_time.nanos, 123);
+    EXPECT_EQ(zero.sample_count, 4u);
+    EXPECT_EQ(zero.scalar_stride_bytes, bytes ? 1u : 2u);
+    ASSERT_EQ(zero.means_count, bytes ? 460u : 1024u);
+    for (std::size_t i = 0; i < zero.means_count; ++i)
+      EXPECT_DOUBLE_EQ(zero.means[i],
+                       bytes ? (i % 255) + .25 : double(i) - 511.5);
+    EXPECT_EQ(Encode(visio_schema_v1_calibration_TactileLayout_fields, *layout),
+              raw);
+  }
+}
+
+TEST(TactileZeroWire, OversizedMeans) {
+  const auto vectors = visio_golden::Load("tactile_vectors.txt");
+  auto layout = NewLayout();
+  EXPECT_FALSE(Decode(visio_schema_v1_calibration_TactileLayout_fields,
+                      vectors.at("oversized.layout"), layout.get()));
+  EXPECT_EQ(layout->zero, nullptr);
+  ASSERT_TRUE(Decode(visio_schema_v1_calibration_TactileLayout_fields,
+                     vectors.at("tachin.layout"), layout.get()));
+  layout->zero->means_count = 1025;
+  std::size_t size = 0;
+  EXPECT_FALSE(pb_get_encoded_size(
+      &size, visio_schema_v1_calibration_TactileLayout_fields, layout.get()));
+}
 
 TEST(CalibrationNanopb, SetCalibrationCameraIntrinsicsRoundTrip) {
   visio_schema_v1_control_Command cmd = visio_schema_v1_control_Command_init_zero;

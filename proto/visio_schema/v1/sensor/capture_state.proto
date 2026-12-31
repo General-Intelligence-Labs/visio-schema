@@ -63,4 +63,21 @@ message CaptureState {
     string detail = 6; // why it is not ready, for logs and support (English, not for display)
   }
   repeated Member members = 13;
+
+  enum PreparationPhase {
+    PREPARATION_PHASE_NONE = 0;
+    PREPARATION_PHASE_GLOVE_POSTURE = 1;
+    PREPARATION_PHASE_GLOVE_SAMPLING = 2;
+    PREPARATION_PHASE_GLOVE_DONE = 3;
+  }
+  PreparationPhase preparation_phase = 14;
+  // Head CLOCK_MONOTONIC nanoseconds, independent of wire header remapping.
+  // Both gloves use the same half-open five-second sampling window. Zero
+  // means the countdown has not started (or this capture needs no new zero).
+  int64 zero_window_start_ns = 15;
+  int64 zero_window_end_ns = 16;
+  // Authoritative formal capture boundary, after preparation. Phone files
+  // may contain earlier preparation data. Baselines precede this marker.
+  // Zero until a successful start. A failed preparation uses stop_reason.
+  int64 formal_start_ns = 17;
 }

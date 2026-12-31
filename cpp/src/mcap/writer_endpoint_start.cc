@@ -55,6 +55,36 @@ void McapWriterEndpoint::ArmStart(wire::SyncPoint target,
   writer_->ArmStart(target, wait);
 }
 
+void McapWriterEndpoint::PaceSlice(
+    std::chrono::steady_clock::time_point start) {
+  // Never spend a startup or paired keyframe alignment budget on pacing.
+  if (writer_->rotation_deadline()) return;
+  const auto deadline = start + pacing_.slice_interval;
+  if (std::chrono::steady_clock::now() >= deadline) return;
+  std::unique_lock<std::mutex> lk(mu_);
+  if (stop_ || draining_) return;
+  const auto pending = PendingBytesLocked();
+  if (pending >= pacing_.backlog_bytes) return;
+  // Only the queue can grow while this writer is asleep. Producers need
+  // not read either the in-flight gauge or rotation state on every Send.
+  wake_queue_bytes_ = queue_bytes_ + (pacing_.backlog_bytes - pending);
+  const auto before = std::chrono::steady_clock::now();
+  cv_.wait_until(lk, deadline, [this] {
+    return stop_ || draining_ || !wake_queue_bytes_;
+  });
+  paced_ += std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now() - before);
+  wake_queue_bytes_ = 0;
+}
+
+void McapWriterEndpoint::BeginDrain() {
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    draining_ = true;
+  }
+  cv_.notify_all();
+}
+
 void McapWriterEndpoint::Stop() { StopFor(std::chrono::milliseconds::max()); }
 
 bool McapWriterEndpoint::finalized() const {
@@ -103,6 +133,7 @@ bool McapWriterEndpoint::StopFor(std::chrono::milliseconds timeout) {
 }
 
 void McapWriterEndpoint::Finalize() noexcept {
+  writer_->pace_slice_ = {};
   try {
     writer_->Close();
   } catch (...) {

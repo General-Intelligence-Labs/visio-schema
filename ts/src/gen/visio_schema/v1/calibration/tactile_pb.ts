@@ -33,13 +33,15 @@ import type { GenEnum, GenFile, GenMessage } from "@bufbuild/protobuf/codegenv2"
 import { enumDesc, fileDesc, messageDesc } from "@bufbuild/protobuf/codegenv2";
 import type { PackedElementField } from "../../../foxglove/PackedElementField_pb.js";
 import { file_foxglove_PackedElementField } from "../../../foxglove/PackedElementField_pb.js";
+import type { Timestamp } from "@bufbuild/protobuf/wkt";
+import { file_google_protobuf_timestamp } from "@bufbuild/protobuf/wkt";
 import type { Message } from "@bufbuild/protobuf";
 
 /**
  * Describes the file visio_schema/v1/calibration/tactile.proto.
  */
 export const file_visio_schema_v1_calibration_tactile: GenFile = /*@__PURE__*/
-  fileDesc("Cil2aXNpb19zY2hlbWEvdjEvY2FsaWJyYXRpb24vdGFjdGlsZS5wcm90bxIbdmlzaW9fc2NoZW1hLnYxLmNhbGlicmF0aW9uIs8DCg1UYWN0aWxlTGF5b3V0EkcKCXByZWNpc2lvbhgBIAEoDjI0LnZpc2lvX3NjaGVtYS52MS5jYWxpYnJhdGlvbi5UYWN0aWxlTGF5b3V0LlByZWNpc2lvbhJACgZncm91cHMYAiADKAsyMC52aXNpb19zY2hlbWEudjEuY2FsaWJyYXRpb24uVGFjdGlsZUxheW91dC5Hcm91cBJACgZwb2ludHMYAyADKAsyMC52aXNpb19zY2hlbWEudjEuY2FsaWJyYXRpb24uVGFjdGlsZUxheW91dC5Qb2ludBo1CgVHcm91cBIsCgZmaWVsZHMYASADKAsyHC5mb3hnbG92ZS5QYWNrZWRFbGVtZW50RmllbGQaZgoFUG9pbnQSDQoFZ3JvdXAYASABKA0SEAoIdGF4ZWxfaWQYAiABKA0SDQoFaW5kZXgYAyABKA0SDAoEcGFydBgEIAEoCRIJCgF4GAUgASgCEgkKAXkYBiABKAISCQoBehgHIAEoAiJSCglQcmVjaXNpb24SGQoVUFJFQ0lTSU9OX1VOU1BFQ0lGSUVEEAASCwoHTE9HSUNBTBABEg8KC0FQUFJPWElNQVRFEAISDAoITUVBU1VSRUQQA2IGcHJvdG8z", [file_foxglove_PackedElementField]);
+  fileDesc("Cil2aXNpb19zY2hlbWEvdjEvY2FsaWJyYXRpb24vdGFjdGlsZS5wcm90bxIbdmlzaW9fc2NoZW1hLnYxLmNhbGlicmF0aW9uIv0FCg1UYWN0aWxlTGF5b3V0EkcKCXByZWNpc2lvbhgBIAEoDjI0LnZpc2lvX3NjaGVtYS52MS5jYWxpYnJhdGlvbi5UYWN0aWxlTGF5b3V0LlByZWNpc2lvbhJACgZncm91cHMYAiADKAsyMC52aXNpb19zY2hlbWEudjEuY2FsaWJyYXRpb24uVGFjdGlsZUxheW91dC5Hcm91cBJACgZwb2ludHMYAyADKAsyMC52aXNpb19zY2hlbWEudjEuY2FsaWJyYXRpb24uVGFjdGlsZUxheW91dC5Qb2ludBI9CgR6ZXJvGAQgASgLMi8udmlzaW9fc2NoZW1hLnYxLmNhbGlicmF0aW9uLlRhY3RpbGVMYXlvdXQuWmVybxo1CgVHcm91cBIsCgZmaWVsZHMYASADKAsyHC5mb3hnbG92ZS5QYWNrZWRFbGVtZW50RmllbGQaZgoFUG9pbnQSDQoFZ3JvdXAYASABKA0SEAoIdGF4ZWxfaWQYAiABKA0SDQoFaW5kZXgYAyABKA0SDAoEcGFydBgEIAEoCRIJCgF4GAUgASgCEgkKAXkYBiABKAISCQoBehgHIAEoAhrsAQoEWmVybxIMCgR1bml0GAEgASgJEhoKEmJpbmRpbmdfZ2VuZXJhdGlvbhgCIAEoBBIWCg5jYWxpYnJhdGlvbl9pZBgDIAEoCRIuCgpzdGFydF90aW1lGAQgASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcBIsCghlbmRfdGltZRgFIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXASFAoMc2FtcGxlX2NvdW50GAYgASgEEhsKE3NjYWxhcl9zdHJpZGVfYnl0ZXMYByABKA0SEQoFbWVhbnMYCCADKAFCAhABIlIKCVByZWNpc2lvbhIZChVQUkVDSVNJT05fVU5TUEVDSUZJRUQQABILCgdMT0dJQ0FMEAESDwoLQVBQUk9YSU1BVEUQAhIMCghNRUFTVVJFRBADYgZwcm90bzM", [file_foxglove_PackedElementField, file_google_protobuf_timestamp]);
 
 /**
  * @generated from message visio_schema.v1.calibration.TactileLayout
@@ -63,6 +65,11 @@ export type TactileLayout = Message<"visio_schema.v1.calibration.TactileLayout">
    * @generated from field: repeated visio_schema.v1.calibration.TactileLayout.Point points = 3;
    */
   points: TactileLayout_Point[];
+
+  /**
+   * @generated from field: visio_schema.v1.calibration.TactileLayout.Zero zero = 4;
+   */
+  zero?: TactileLayout_Zero | undefined;
 };
 
 /**
@@ -160,6 +167,78 @@ export type TactileLayout_Point = Message<"visio_schema.v1.calibration.TactileLa
  */
 export const TactileLayout_PointSchema: GenMessage<TactileLayout_Point> = /*@__PURE__*/
   messageDesc(file_visio_schema_v1_calibration_tactile, 0, 1);
+
+/**
+ * An optional zero measured from the original scalar readings. It changes
+ * neither the geometry nor TactileRaw.data. Absence means no usable zero.
+ * Consumers subtract in raw units before applying display ranges or clamps.
+ *
+ * @generated from message visio_schema.v1.calibration.TactileLayout.Zero
+ */
+export type TactileLayout_Zero = Message<"visio_schema.v1.calibration.TactileLayout.Zero"> & {
+  /**
+   * physical sensor identity, not just its left/right side
+   *
+   * @generated from field: string unit = 1;
+   */
+  unit: string;
+
+  /**
+   * Changes whenever the producer binds a connection or changes its layout.
+   *
+   * @generated from field: uint64 binding_generation = 2;
+   */
+  bindingGeneration: bigint;
+
+  /**
+   * Unique across producer boots; unchanged when a later take reuses it.
+   *
+   * @generated from field: string calibration_id = 3;
+   */
+  calibrationId: string;
+
+  /**
+   * Half-open sampling window [start_time, end_time), in the same producer
+   * monotonic clock as TactileRaw.timestamp, independent of retransmission.
+   *
+   * @generated from field: google.protobuf.Timestamp start_time = 4;
+   */
+  startTime?: Timestamp | undefined;
+
+  /**
+   * @generated from field: google.protobuf.Timestamp end_time = 5;
+   */
+  endTime?: Timestamp | undefined;
+
+  /**
+   * complete frames contributing to every mean
+   *
+   * @generated from field: uint64 sample_count = 6;
+   */
+  sampleCount: bigint;
+
+  /**
+   * This zero describes a contiguous, uniform scalar buffer. Entry i is the
+   * mean of the scalar beginning at raw byte i * scalar_stride_bytes, using
+   * the numeric type described by the layout. Include unmapped raw scalars,
+   * not only the subset of readings which have a geometric Point.
+   *
+   * @generated from field: uint32 scalar_stride_bytes = 7;
+   */
+  scalarStrideBytes: number;
+
+  /**
+   * @generated from field: repeated double means = 8 [packed = true];
+   */
+  means: number[];
+};
+
+/**
+ * Describes the message visio_schema.v1.calibration.TactileLayout.Zero.
+ * Use `create(TactileLayout_ZeroSchema)` to create a new message.
+ */
+export const TactileLayout_ZeroSchema: GenMessage<TactileLayout_Zero> = /*@__PURE__*/
+  messageDesc(file_visio_schema_v1_calibration_tactile, 0, 2);
 
 /**
  * Provenance of the x/y coordinates. v1 ships LOGICAL only.

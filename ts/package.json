@@ -51,7 +51,7 @@
     "typescript": "^5.6.0"
   },
   "scripts": {
-    "gen": "buf generate .. --template buf.gen.es.yaml",
+    "gen": "buf generate .. --template buf.gen.es.yaml && python3 ../scripts/gen_nanopb_bounds.py --ts src/gen/visio_schema/wire/nanopb_bounds.ts",
     "build": "tsc -p tsconfig.build.json",
     "pack-check": "npm run build && node scripts/stage-golden.mjs && node scripts/verify-pack.mjs",
     "prepack": "npm run pack-check",

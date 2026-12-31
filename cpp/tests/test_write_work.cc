@@ -21,7 +21,9 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
+#include "mcap_arena_boundary.hpp"
 #include "mcap_writer_test_util.hpp"
 #include "visio_schema/mcap/writer_endpoint.hpp"
 #include "visio_schema/wire/control.hpp"
@@ -164,6 +166,70 @@ class WriteWork : public testing::Test {
     return id == channel_.id ? &channel_ : nullptr;
   };
 };
+
+TEST_F(WriteWork, PacingCountsStorageDelay) {
+  using namespace std::chrono_literals;
+  auto storage = std::make_shared<mcap_arena_test::Storage>();
+  McapWriterEndpoint writer(path_, resolve_, 0, 0,
+                            transport::WritePolicy::lossless(), {}, false,
+                            0, 0, mcap_test::TestKey(7), {}, storage, 0ms,
+                            std::nullopt, {10ms, 1024 * 1024});
+  storage->append.Arm();
+  writer.Start(nullptr, nullptr);
+  writer.Send(mcap_test::Data(channel_.id, std::string(800 * 1024, 'x')));
+  EXPECT_TRUE(storage->append.WaitEntered());
+  std::this_thread::sleep_for(80ms);
+  storage->append.Release();
+  ASSERT_TRUE(writer.StopFor(2s));
+  const auto stats = writer.stats();
+  EXPECT_EQ(stats.slow_writes, 1u);
+  EXPECT_GE(stats.max_block_ns, 80'000'000u);
+  EXPECT_EQ(stats.blocked_ns, stats.max_block_ns);
+}
+
+TEST_F(WriteWork, LateFrameKeepsAlignedCut) {
+  using namespace std::chrono_literals;
+  auto left = mcap_test::MakeChannel(kFirstDynamic, "/left");
+  auto right = mcap_test::MakeChannel(kFirstDynamic + 1, "/right");
+  left.schema_name = right.schema_name = kCompressedVideoSchema;
+  const auto resolve = [&](std::uint32_t id) {
+    return id == left.id ? &left : &right;
+  };
+  McapRotationPolicy rotation;
+  rotation.video_ids = {left.id, right.id};
+  const auto key = mcap_test::TestKey(7);
+  McapWriterEndpoint writer(path_, resolve, 720 * 1024, 0,
+                            transport::WritePolicy::lossless(), {}, true,
+                            0, 0, key, {}, {}, 0ms, rotation,
+                            {5s, 4 * 1024 * 1024});
+  const auto send = [&](const Channel& eye, unsigned frame, int kib) {
+    auto msg = mcap_test::Data(eye.id, std::string(kib * 1024, 'x'));
+    msg.keyframe = frame != 2;
+    msg.sync_point = {1, 1, frame};
+    SetTimestampNs(&msg.timestamp, frame * 33'000'000LL);
+    writer.Send(msg);
+  };
+  send(left, 1, 360);
+  send(right, 1, 360);
+  send(left, 3, 1);
+  // The late right P-frame flushes a full old chunk while the left IDR
+  // waits. Pacing here would expire the 100 ms cut before the right IDR.
+  send(right, 2, 64);
+  send(right, 3, 1);
+  writer.Start(nullptr, nullptr);
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  while (writer.pending_bytes() &&
+         std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(1ms);
+  EXPECT_EQ(writer.pending_bytes(), 0u);
+  writer.Stop();
+  EXPECT_EQ(writer.stats().rotation.aligned, 1u);
+  EXPECT_EQ(writer.stats().rotation.cancelled, 0u);
+  EXPECT_EQ(writer.stats().video_frames, 5u);
+  ASSERT_EQ(mcap_test::PartCount(stem_), 2);
+  for (int part : {0, 1})
+    EXPECT_TRUE(mcap_test::PartIsWhole(mcap_test::PartPath(stem_, part), key));
+}
 
 TEST_F(WriteWork, BothModesKeepPayload) {
   for (const bool continuation : {false, true}) {

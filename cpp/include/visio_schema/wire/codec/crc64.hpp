@@ -7,13 +7,9 @@
 //   crc = Crc64EcmaUpdate(crc, a, na);
 //   crc = Crc64EcmaUpdate(crc, b, nb);   // == one pass over a+b
 //
-// CRC-64/XZ is the checksum Aliyun OSS computes server-side for every stored
-// object and returns as x-oss-hash-crc64ecma, and the plugin digest
-// kDigestCrc64Ecma. CRC-64/NVME is the full-object checksum R2 multipart
-// uploads carry, which upload receipts bind. The one implementation: the
-// firmware folds them into an upload's read callback (end-to-end integrity
-// without a second whole-file hash pass), and the plugin host digests
-// recordings with CRC-64/XZ.
+// CRC-64/XZ corresponds to Aliyun OSS x-oss-hash-crc64ecma and the plugin
+// digest kDigestCrc64Ecma. R2 Ingest receipts use CRC-64/NVME over the
+// entire object.
 //
 // Slicing-by-8: eight bytes per step, the low and high halves of the 64-bit
 // state each folded with four lookups, so a 32-bit core never shifts a 64-bit
@@ -22,10 +18,7 @@
 // loads use memcpy on little-endian hosts; other byte orders keep byte loads.
 // A four-byte step and then a scalar tail read only the remaining bytes.
 //
-// An earlier Cortex-A7 benchmark of 128 KiB byte-load calls measured
-// 6.4 ms/MiB from DDR, versus 11.0 for the prior slicing-by-4.
-//
-// Header-only and C++17: the embeddable target's toolchain is gcc 8.3.
+// Header-only, C++17.
 #pragma once
 
 #include <array>

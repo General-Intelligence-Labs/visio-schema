@@ -13,10 +13,51 @@ An upload report event (`docs/protocol/ingest-api.md` §4.7) gains an optional
 R2, `x-amz-request-id` on S3, and so on), which is what a store's support needs
 to investigate a failure. Optional: older rigs omit it, older services ignore it.
 
+### SetAutoTime — set the clock from the internet
+
+`Command.set_auto_time` (tag 60) switches a device's automatic time on or off:
+with internet access, it asks public time servers for UTC once per boot and sets
+its wall clock, waiting for a running recording to end. Persisted device-side,
+default on. `DeviceState.auto_time`
+(field 62) reports it; `UNSUPPORTED` means the device has no internet access of
+its own or predates the switch. `SetTime` is unchanged, and the last one to set
+the clock wins. Additive.
+
+### SetMaxExposure — a per-unit cap on exposure time
+
+`Command.set_max_exposure` (tag 61) caps every camera's exposure at
+`max_exposure_us` microseconds (0 = no cap, else 100–1 000 000), so fast motion
+stays sharp; past the cap the AE raises gain instead, so a dim scene gets
+noisier and then darker. Persisted device-side and applied live.
+`DeviceState.max_exposure_us` (field 63, explicit presence) reports the cap in
+force; its absence means the device cannot run the setting or predates it.
+
+The cap and `SetAntiFlicker` are mutually exclusive, enforced by the device:
+the last one set wins. A non-zero cap switches anti-flicker OFF, and
+`SetAntiFlicker` 50/60 Hz removes the cap. The two share one camera apply, so
+`anti_flicker_pending` (field 43) now covers a pending cap too. Additive; no
+existing field changes meaning.
+
 ### Fan speed telemetry
 
 Add optional `SystemHealth.fan_rpm` telemetry. A present zero is a valid
 tachometer reading.
+
+### Ingest API: CRC-64/NVME for Cloudflare R2
+
+[R2 file declarations](docs/protocol/ingest-api-r2.md) now support
+`crc64nvme` without `md5` for recordings and `session.json`, including
+single PUTs. Services must support this format before clients use it.
+
+- Verify size and full-object CRC-64/NVME for files that declare it.
+  A multipart `ETag` is not a file checksum.
+- A recording file with `crc64nvme` appends `:CRC64NVME:<crc64nvme>` to
+  its `content_digest` line. Keep the MD5 field empty when omitted.
+  Existing receipts and the rules for other stores remain valid.
+- R2 credentials require object read and write access within the assigned
+  folder ([Ingest API](docs/protocol/ingest-api.md) §4.4).
+- `visio_schema.ingest.ManifestEntry` gains `crc64nvme`. The C++ codec's
+  `wire/codec/crc64.hpp` gains `Crc64NvmeUpdate` beside `Crc64EcmaUpdate`.
 
 ### Plugins (ABI 0, preview)
 
@@ -81,18 +122,6 @@ A head publishes a USB tactile glove under `/glove_<side>/tactile/0` with an
 `APPROXIMATE` layout. `visio-display` now draws APPROXIMATE and MEASURED tactile
 layouts at their own coordinates instead of reshaping them as a JQ grid. No
 message changes.
-
-### Ingest API: optional upload reports
-
-Add `POST /v1/uploads/{upload_id}/report` to the Ingest API
-([`docs/protocol/ingest-api.md`](docs/protocol/ingest-api.md) §4.7): a rig
-holding an upload reports every 60 seconds while it has a backlog, after each
-failed or interrupted attempt, and once when it has caught up. It reports state
-and reason, progress, attempt counts, the Wi-Fi link, live-stream viewers, and
-its last 32 failures. Optional on both sides and advisory: the rig ignores the
-reply and stops reporting to a service that answers `404`, `405` or `501`; the
-service must not let a report change an upload. Existing services and rigs are
-unaffected.
 
 ### SD startup and insertion status
 

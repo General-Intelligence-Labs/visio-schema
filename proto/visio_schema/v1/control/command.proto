@@ -84,7 +84,17 @@ message Command {
     SetRequiredDevices set_required_devices = 56;
     NoticePackCommand notice_pack = 57;
     PluginCommand plugin = 58;
+    SetGloveZero set_glove_zero = 59;
+    SetAutoTime set_auto_time = 60;
+    SetMaxExposure set_max_exposure = 61;
   }
+}
+
+// Persist the head's USB tactile glove zero policy. The first capture after
+// boot or rebinding always measures a new zero; this command cannot disable
+// that requirement. A change applies to the next capture request.
+message SetGloveZero {
+  bool before_each_capture = 1;
 }
 
 // Persist a board-advertised capture preset. Applied after restart; resolution
@@ -119,6 +129,10 @@ message CaptureSnapshot {}
 // The mains frequency is the host's to supply — a device cannot know which
 // country it is in, and the wrong one only partly helps, so the user picks it.
 //
+// Mutually exclusive with SetMaxExposure, whose cap the one-period floor would
+// contradict: 50 or 60 Hz also removes an exposure cap. OFF leaves the cap
+// alone.
+//
 // Persisted to a device-side sidecar and applied LIVE (the next AE cycle) — no
 // reboot, and an in-flight recording takes it mid-session. A device that cannot
 // run the setting rejects it ("unsupported"), which is EXPECTED. The value in
@@ -131,6 +145,40 @@ message SetAntiFlicker {
     MAINS_60HZ = 2;
   }
   Mains mains = 1;
+}
+
+// The longest exposure (integration time) any camera on this device may use
+// for one frame: the setting a wearer picks to keep fast motion sharp. Left to
+// itself the AE lengthens the exposure in a dim scene up to its tuned limit,
+// about one frame, and anything that moves smears.
+//
+// Capped, the AE never exposes longer and raises gain instead, so a dim scene
+// gets noisier and, once gain is at its ceiling, darker. That cost is why it
+// is a setting and not the default. A cap above the longest exposure the
+// camera's tuning uses changes nothing. 0 removes the cap and restores the
+// camera's tuned behaviour.
+//
+// Mutually exclusive with SetAntiFlicker, whose exposure floor of one mains
+// period (10 ms at 50 Hz, 8.33 ms at 60 Hz) a cap would contradict. The last
+// one set wins: a non-zero cap switches anti-flicker OFF, and SetAntiFlicker
+// 50/60 Hz removes the cap. The device applies that rule whoever sends the
+// command, and the reply's DeviceState reports both settings.
+//
+// Persisted to a device-side sidecar and applied LIVE (the next AE cycle) — no
+// reboot, and an in-flight recording takes it mid-session. A device that cannot
+// run the setting rejects it ("unsupported"), which is EXPECTED. A non-zero
+// value outside 100-1000000 µs is rejected ("out_of_range"). The value in force
+// is reported in DeviceState.max_exposure_us, whose presence also tells the app
+// that the firmware supports the setting.
+//
+// Address it to one device: an empty Command.target_device is a broadcast,
+// which behind a hub sets every camera board at once.
+//
+// Note on downgrade: the sidecar survives a rollback to firmware that predates
+// this command, and such firmware ignores it, so a capped device runs its tuned
+// exposure until re-upgraded.
+message SetMaxExposure {
+  uint32 max_exposure_us = 1;  // microseconds; 0 = no cap, else 100-1000000
 }
 
 // Enable/disable the periodic tick-tock voice heartbeat a speaker-equipped
@@ -556,8 +604,8 @@ message SetRecordingMeta {
   optional string environment_id = 10;
 }
 
-// Set the device's wall clock + UTC offset. The boards have no RTC and boot
-// to 1970-01-01, so a host pushes the real time (typically right after it
+// Set the device's wall clock + UTC offset. A board may boot without a
+// clock it can trust, so a host pushes the real time (typically right after it
 // connects, before recording) so session timestamps are correct. Answered by a
 // CommandResult (ok + DeviceState).
 //
@@ -574,6 +622,24 @@ message SetTime {
   // them out, and the stored fix is kept.
   optional double latitude  = 3;  // GPS
   optional double longitude = 4;  // GPS
+}
+
+// Enable/disable setting the clock from the internet on this device.
+//
+// Switched ON, a device that has internet access asks public time servers for
+// UTC once per boot and sets its wall clock from the first that answers.
+// SetTime keeps working either way, and the last one to set the clock wins.
+// Switched OFF the device sends no time request. A recording holds this off
+// until it ends; it does not hold off SetTime.
+//
+// The servers give UTC only: the UTC offset still comes from a host (SetTime).
+//
+// Persisted to a device-side sidecar and applied without a reboot; switching ON
+// fetches the time at once unless this boot already has it or a recording is
+// running. Default is ENABLED.
+// The current value is reported in DeviceState.auto_time.
+message SetAutoTime {
+  bool enabled = 1;
 }
 
 // Provision Wi-Fi STA credentials and (re)associate. Replaces POST /wifi.

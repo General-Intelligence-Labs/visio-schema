@@ -85,6 +85,23 @@ Add a **Plot** panel for `/glove_left/imu_raw/3`, a **3D**/orientation panel for
 
 Foxglove Studio can also open the written `.mcap` directly (File ▸ Open).
 
+## Python — undistort a Visio MCAP
+
+Pass one file or all parts of a single GI EGO1GS/EGO1 recording (firmware
+1.0.3 or later). Each camera must have the same calibration throughout the
+recording. `Session` orders the parts and uses `visio.rotation` to decode video
+across part boundaries. Unmarked parts must be independently decodable.
+
+The example writes one new MCAP with H.265 video and matching pinhole intrinsics.
+It preserves the optical frames, extrinsics, other streams and metadata except
+for the input part markers (`visio.rotation`). The output must not already exist.
+
+```bash
+pip install "visio-schema[reader,rectify]"
+python examples/python/undistort_mcap.py in.mcap out.mcap
+python examples/python/undistort_mcap.py recording/ego_*.mcap combined.mcap
+```
+
 ## Python — sync your clock to a device (heartbeat NTP)
 
 `python/timesync_client.py` is the whole timesync exchange in one file: it answers the
